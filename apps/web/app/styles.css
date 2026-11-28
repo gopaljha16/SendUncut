@@ -97,3 +97,5 @@ button, input { font: inherit; }
   .site-header { flex-wrap: wrap; }
   .site-header nav { order: 3; width: 100%; }
 }
+.verification-hashes { overflow-wrap: anywhere; }
+.verification-hashes dd { margin: .25rem 0 1rem; }

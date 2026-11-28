@@ -177,6 +177,10 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
   const saved = join(folder, 'received.bin');
   await (await event).saveAs(saved);
   assert.equal(await digest(saved), expected);
+  for (const page of [sender, receiver]) {
+    await page.getByText('View SHA-256 hashes', { exact: true }).click();
+    assert.equal(await page.locator('.verification-hashes code').textContent(), expected);
+  }
   assert.ok(!signalOrigin || secureSocket, 'The export should use the configured WSS endpoint.');
   assert.equal(await receiver.evaluate(async () => {
     const directory = await navigator.storage.getDirectory();

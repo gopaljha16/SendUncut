@@ -265,6 +265,13 @@ export default function Workspace() {
       </>}
       {phase === 'complete' && <>
         <p>SHA-256 matched for every file.</p>
+        <details>
+          <summary>View SHA-256 hashes</summary>
+          <dl className="verification-hashes">{snapshot.entries.map((entry, index) => <div key={entry.id}>
+            <dt>{[...(entry.folders ?? []), entry.name].join('/')}</dt>
+            <dd><code>{snapshot.hashes[index]}</code></dd>
+          </div>)}</dl>
+        </details>
         {downloads.length > 0 && <ul className="file-list" aria-label="Verified downloads">{downloads.map((file) =>
           <li key={file.id}><span className="file-name">{file.name}</span><a href={file.url} download={file.name}>Download</a></li>)}</ul>}
       </>}
