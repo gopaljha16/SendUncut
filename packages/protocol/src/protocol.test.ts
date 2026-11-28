@@ -1,0 +1,19 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { decodeChunk, encodeChunk, readControl, readManifest, safeName } from './protocol.ts';
+
+test('chunk codec preserves exact bytes and large safe offsets', () => {
+  const original = Uint8Array.from([0, 255, 17]);
+  const encoded = encodeChunk(3, 50_000_000_000, original);
+  assert.deepEqual(decodeChunk(encoded), { id: 3, offset: 50_000_000_000, bytes: original });
+  new DataView(encoded).setUint32(12, 4);
+  assert.throws(() => decodeChunk(encoded), /header/);
+});
+
+test('manifest validates IDs, safe sizes and file names', () => {
+  assert.deepEqual(readManifest([{ id: 0, name: '../demo.mov', size: 0 }]), [{ id: 0, name: '_demo.mov', size: 0 }]);
+  assert.equal(safeName('CON.txt'), 'received-file');
+  assert.throws(() => readManifest([{ id: 1, name: 'file', size: 0 }]), /details/);
+  assert.throws(() => readManifest([{ id: 0, name: 'file', size: Infinity }]), /details/);
+  assert.throws(() => readControl('{"v":2,"type":"ACK"}'), /Unsupported/);
+});

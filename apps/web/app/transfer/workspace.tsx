@@ -1,0 +1,219 @@
+'use client';
+
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { Snapshot, TransferSession as Session } from '@senduncut/transfer-engine';
+
+type Download = { id: number; name: string; url: string };
+type SaveModule = typeof import('@senduncut/transfer-engine/save');
+
+const subscribeHash = (notify: () => void) => {
+  window.addEventListener('hashchange', notify);
+  return () => window.removeEventListener('hashchange', notify);
+};
+const initialPhase = {
+  connecting: 'Connecting',
+  waiting: 'Waiting for the other person',
+  approval: 'A recipient is waiting',
+  compare: 'Verify the connection',
+  'select-save': 'Choose where to save',
+  running: 'Transfer in progress',
+  complete: 'Transfer verified',
+  failed: 'Transfer interrupted',
+  canceled: 'Transfer canceled',
+};
+
+export function formatBytes(bytes: number) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  const index = bytes > 0 ? Math.min(units.length - 1, Math.floor(Math.log10(bytes) / 3)) : 0;
+  return new Intl.NumberFormat(undefined, { maximumFractionDigits: index ? 1 : 0 }).format(bytes / (1000 ** index)) + ' ' + units[index];
+}
+
+function signalBase() {
+  const configured = process.env.NEXT_PUBLIC_SIGNAL_URL;
+  if (configured) return new URL(configured).origin;
+  if (location.port === '3000' && ['localhost', '127.0.0.1'].includes(location.hostname)) {
+    return location.protocol + '//' + location.hostname + ':8787';
+  }
+  return location.origin;
+}
+
+export default function Workspace() {
+  const fragment = useSyncExternalStore(subscribeHash, () => window.location.hash, () => '');
+  const current = useRef<Session | null>(null);
+  const saveModule = useRef<SaveModule | null>(null);
+  const objectUrls = useRef<string[]>([]);
+  const [files, setFiles] = useState<File[]>([]);
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [downloads, setDownloads] = useState<Download[]>([]);
+  const [role, setRole] = useState<'sender' | 'receiver'>();
+  const [message, setMessage] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [saveCapability, setSaveCapability] = useState({ disk: false, downloads: false });
+  const active = snapshot && !['complete', 'failed', 'canceled'].includes(snapshot.phase);
+  const isInvitation = fragment.startsWith('#') && fragment.length > 1;
+
+  useEffect(() => {
+    const urls = objectUrls.current;
+    return () => {
+      current.current?.dispose();
+      urls.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, []);
+
+  function addFiles(selection: FileList | File[]) {
+    const list = Array.from(selection);
+    if (!list.length) return;
+    setFiles((previous) => [...previous, ...list].slice(0, 100));
+    setMessage(list.length + files.length > 100 ? 'One transfer can include up to 100 files.' : '');
+  }
+
+  async function start(nextRole: 'sender' | 'receiver') {
+    if (current.current || busy) return;
+    setBusy(true);
+    setMessage('');
+    setRole(nextRole);
+    try {
+      const [engine, save] = await Promise.all([
+        import('@senduncut/transfer-engine'), import('@senduncut/transfer-engine/save'),
+      ]);
+      saveModule.current = save;
+      const session = new engine.TransferSession(nextRole, signalBase(), (state) => {
+        if (state.phase === 'select-save') {
+          setSaveCapability({ disk: save.canSaveToDisk(state.entries.length), downloads: state.total <= save.FALLBACK_BYTES });
+        }
+        setSnapshot(state);
+      });
+      current.current = session;
+      if (nextRole === 'receiver') history.replaceState(history.state, '', location.pathname);
+      await session.start(nextRole === 'sender' ? files : fragment);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'The transfer could not start.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function chooseSave(useDownload: boolean) {
+    if (!snapshot || !saveModule.current || busy) return;
+    setBusy(true);
+    setMessage('');
+    try {
+      const open = await saveModule.current.chooseDestination(snapshot.entries, useDownload, (entry, blob) => {
+        const url = URL.createObjectURL(blob);
+        objectUrls.current.push(url);
+        setDownloads((previous) => [...previous, { id: entry.id, name: entry.name, url }]);
+      });
+      await current.current?.accept(open);
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === 'AbortError')) {
+        setMessage(error instanceof Error ? error.message : 'The save location could not be opened.');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyInvite() {
+    if (!snapshot?.invite) return;
+    try {
+      await navigator.clipboard.writeText(snapshot.invite);
+      setMessage('Invitation copied.');
+    } catch { setMessage('Select and copy the invitation link below.'); }
+  }
+
+  function reset() {
+    current.current?.dispose();
+    current.current = null;
+    objectUrls.current.splice(0).forEach((url) => URL.revokeObjectURL(url));
+    setDownloads([]);
+    setSnapshot(undefined);
+    setFiles([]);
+    setRole(undefined);
+    setMessage('');
+  }
+
+  const total = files.reduce((sum, file) => sum + file.size, 0);
+  const fileTotal = snapshot?.entries.length ?? 0;
+  const phase = snapshot?.phase;
+  const canShare = role === 'sender' && snapshot?.invite && (phase === 'waiting' || phase === 'approval');
+  return <div className="workspace">
+    {!snapshot && (isInvitation && role !== 'sender' ? <>
+      <h1>Receive original files</h1>
+      <p>Join when the sender is online. Compare the verification code with them before accepting any files.</p>
+      <button type="button" className="button" disabled={busy} onClick={() => start('receiver')}>Join transfer</button>
+    </> : <>
+      <h1>Send original files</h1>
+      <p>Choose files and share a private invitation with one person. Keep both tabs online until the transfer finishes.</p>
+      <div className={'drop-target' + (dragging ? ' dragging' : '')}
+        onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
+        onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
+        onDrop={(event) => { event.preventDefault(); setDragging(false); if (!busy) addFiles(event.dataTransfer.files); }}>
+        <label htmlFor="source-files">Choose files</label>
+        <input id="source-files" type="file" multiple disabled={busy}
+          onChange={(event) => { if (event.target.files) addFiles(event.target.files); event.target.value = ''; }} />
+        <p>Or drag files here.</p>
+      </div>
+      {files.length > 0 && <>
+        <ul className="file-list" aria-label="Selected files">
+          {files.map((file, index) => <li key={file.name + '-' + index}>
+            <span className="file-name">{file.name}</span><span>{formatBytes(file.size)}</span>
+            <button type="button" className="text-button" aria-label={'Remove ' + file.name} disabled={busy}
+              onClick={() => setFiles(files.filter((_, position) => position !== index))}>Remove</button>
+          </li>)}
+        </ul>
+        <p>{files.length} {files.length === 1 ? 'file' : 'files'} · {formatBytes(total)}</p>
+      </>}
+      <button type="button" className="button" disabled={!files.length || busy} onClick={() => start('sender')}>Create invitation</button>
+    </>)}
+    {snapshot && <>
+      <div className="workspace-title">
+        <h1>{initialPhase[snapshot.phase]}</h1>
+        {snapshot.path === 'direct' && <span className="path-tag">Direct connection</span>}
+      </div>
+      {snapshot.message && <p role="alert">{snapshot.message}</p>}
+      {canShare && <>
+        <p>Send this link to the intended recipient. It contains the information needed to join and verify this transfer.</p>
+        <label className="field-label" htmlFor="invitation">Private invitation link</label>
+        <input id="invitation" className="link-field" value={snapshot.invite} readOnly onFocus={(event) => event.target.select()} />
+        <button type="button" className="button secondary" onClick={copyInvite}>Copy invitation</button>
+      </>}
+      {phase === 'approval' && <button type="button" className="button" onClick={() => current.current?.approve()}>Approve recipient</button>}
+      {phase === 'compare' && <>
+        <p>Compare this code with the other person over a channel you already trust. Continue only when every group matches.</p>
+        <output className="verify-code" aria-label="Peer verification code">{snapshot.code}</output>
+        <button type="button" className="button" disabled={snapshot.approvedLocally}
+          onClick={() => current.current?.compare()}>Codes match</button>
+        {snapshot.approvedLocally && <p role="status">Waiting for the other person to finish verification or choose a destination.</p>}
+      </>}
+      {fileTotal > 0 && ['select-save', 'running', 'complete'].includes(phase ?? '') &&
+        <ul className="file-list" aria-label="Transfer files">
+          {snapshot.entries.map((entry, index) => <li key={entry.id}>
+            <span className="file-name">{entry.name}</span><span>{formatBytes(entry.size)}</span>
+            {index < snapshot.completed && <span className="verified">Verified</span>}
+          </li>)}
+        </ul>}
+      {phase === 'select-save' && <>
+        {saveCapability.disk ? <button type="button" className="button" disabled={busy}
+          onClick={() => chooseSave(false)}>{fileTotal === 1 ? 'Choose save location' : 'Choose destination folder'}</button>
+          : saveCapability.downloads ? <button type="button" className="button" disabled={busy}
+            onClick={() => chooseSave(true)}>Prepare downloads</button>
+            : <p>This browser cannot save a transfer this large. Open the invitation in desktop Chrome or Edge.</p>}
+      </>}
+      {['running', 'complete'].includes(phase ?? '') && <>
+        <label className="field-label" htmlFor="transfer-progress">{formatBytes(snapshot.bytes)} of {formatBytes(snapshot.total)}</label>
+        <progress id="transfer-progress" value={snapshot.total ? snapshot.bytes : (phase === 'complete' ? 1 : 0)}
+          max={Math.max(snapshot.total, 1)} data-elapsed-ms={Math.round(snapshot.elapsedMs)} data-peak-buffered={snapshot.peakBuffered} />
+        <p>{snapshot.completed} of {fileTotal} files verified</p>
+      </>}
+      {phase === 'complete' && <>
+        <p>SHA-256 matched for every file.</p>
+        {downloads.length > 0 && <ul className="file-list" aria-label="Verified downloads">{downloads.map((file) =>
+          <li key={file.id}><span className="file-name">{file.name}</span><a href={file.url} download={file.name}>Download</a></li>)}</ul>}
+      </>}
+      {active && <button type="button" className="text-button cancel" onClick={() => current.current?.cancel()}>Cancel transfer</button>}
+      {!active && <button type="button" className="button secondary" onClick={reset}>Start over</button>}
+    </>}
+    {message && <p role="status">{message}</p>}
+  </div>;
+}

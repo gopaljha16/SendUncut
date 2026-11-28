@@ -1,0 +1,536 @@
+import {
+  BATCH_BYTES, CHUNK_BYTES, FRAME_HEADER, MAX_CONTROL, VERSION, decodeChunk, encodeChunk,
+  readControl, readManifest, sha256Pattern, type Control, type Entry,
+} from '@senduncut/protocol';
+import type { Destination, OpenDestination } from './save';
+
+export type Role = 'sender' | 'receiver';
+export type Phase = 'connecting' | 'waiting' | 'approval' | 'compare' | 'select-save' | 'running' | 'complete' | 'failed' | 'canceled';
+export type Snapshot = {
+  phase: Phase; entries: Entry[]; code?: string; approvedLocally?: boolean; invite?: string;
+  expiresAt?: number; bytes: number; total: number; completed: number; path?: 'direct' | 'relay';
+  elapsedMs: number; peakBuffered: number; hashes: string[]; message?: string;
+};
+type Credential = { id: string; token: string; proof: string };
+type Signal = { type: string; description?: RTCSessionDescriptionInit; reconnectToken?: string };
+const idPattern = /^[0-9a-f]{32}$/;
+const tokenPattern = /^[0-9a-f]{64}$/;
+const encoder = new TextEncoder();
+
+const toHex = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
+const terminal = (phase: Phase) => ['complete', 'failed', 'canceled'].includes(phase);
+
+class HashWorker {
+  private worker = new Worker(new URL('./hash-worker.ts', import.meta.url), { type: 'module' });
+  private current?: { resolve: (value: string) => void; reject: (error: Error) => void };
+  private failure?: Error;
+
+  constructor() {
+    this.worker.onmessage = (event: MessageEvent<string>) => {
+      const pending = this.current;
+      this.current = undefined;
+      pending?.resolve(event.data);
+    };
+    this.worker.onerror = () => this.close(new Error('The file integrity worker failed.'));
+  }
+
+  process(data: ArrayBuffer | 'digest'): Promise<string> {
+    if (this.failure) return Promise.reject(this.failure);
+    if (this.current) return Promise.reject(new Error('A hash update is already running.'));
+    return new Promise((resolve, reject) => {
+      this.current = { resolve, reject };
+      this.worker.postMessage(data, typeof data === 'string' ? [] : [data]);
+    });
+  }
+
+  close(error = new Error('The integrity worker stopped.')) {
+    this.failure = error;
+    this.current?.reject(error);
+    this.current = undefined;
+    this.worker.terminate();
+  }
+}
+
+export function parseInvite(value: string): Credential {
+  const fragment = new URLSearchParams(value.replace(/^#/, ''));
+  const id = fragment.get('room') ?? '';
+  const token = fragment.get('invite') ?? '';
+  const proof = fragment.get('proof') ?? '';
+  if (!idPattern.test(id) || !tokenPattern.test(token) || !tokenPattern.test(proof)) throw new Error('This invitation is incomplete.');
+  return { id, token, proof };
+}
+
+function fingerprint(description: RTCSessionDescription | null) {
+  const values = new Set([...description?.sdp.matchAll(/^a=fingerprint:sha-256 ([A-F0-9:]{95})\r?$/gim) ?? []]
+    .map((match) => match[1].toLowerCase()));
+  if (values.size !== 1) throw new Error('The peer fingerprint could not be validated.');
+  return [...values][0];
+}
+
+async function comparisonCode(peer: RTCPeerConnection, role: Role, credentials: Credential) {
+  const local = fingerprint(peer.localDescription);
+  const remote = fingerprint(peer.remoteDescription);
+  const pair = role === 'sender' ? [local, remote] : [remote, local];
+  const keyBytes = Uint8Array.from(credentials.proof.match(/../g) ?? [], (part) => Number.parseInt(part, 16));
+  const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const result = await crypto.subtle.sign('HMAC', key, encoder.encode(['senduncut-peer-v1', credentials.id, ...pair].join('|')));
+  return toHex(new Uint8Array(result, 0, 8)).match(/.{4}/g)?.join(' ') ?? '';
+}
+
+function gather(peer: RTCPeerConnection) {
+  if (peer.iceGatheringState === 'complete') return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => finish(new Error('Timed out gathering connection candidates.')), 18_000);
+    function finish(error?: Error) {
+      clearTimeout(timer);
+      peer.removeEventListener('icegatheringstatechange', check);
+      if (error) reject(error);
+      else resolve();
+    }
+    function check() { if (peer.iceGatheringState === 'complete') finish(); }
+    peer.addEventListener('icegatheringstatechange', check);
+  });
+}
+
+export class TransferSession {
+  private snapshot: Snapshot = {
+    phase: 'connecting', entries: [], bytes: 0, total: 0, completed: 0, elapsedMs: 0, peakBuffered: 0, hashes: [],
+  };
+  private abort = new AbortController();
+  private credentials?: Credential;
+  private signalSocket?: WebSocket;
+  private peer?: RTCPeerConnection;
+  private data?: RTCDataChannel;
+  private signalHeartbeat?: ReturnType<typeof setInterval>;
+  private connectionTimer?: ReturnType<typeof setTimeout>;
+  private signalQueue = Promise.resolve();
+  private queue = Promise.resolve();
+  private pendingBytes = 0;
+  private writer?: Destination;
+  private openDestination?: OpenDestination;
+  private hash?: HashWorker;
+  private sent = 0;
+  private acknowledged = 0;
+  private batch?: Uint8Array<ArrayBuffer>;
+  private batchLength = 0;
+  private fileIndex = 0;
+  private pendingDigest?: string;
+  private remoteCompared = false;
+  private paired = false;
+  private started = 0;
+  private lastUpdate = 0;
+  private files: File[] = [];
+
+  constructor(privateRole: Role, base: string, onChange: (state: Snapshot) => void) {
+    this.role = privateRole;
+    this.base = base;
+    this.onChange = onChange;
+  }
+
+  readonly role: Role;
+  private readonly base: string;
+  private readonly onChange: (state: Snapshot) => void;
+
+  private update(patch: Partial<Snapshot>) {
+    this.snapshot = { ...this.snapshot, ...patch };
+    this.onChange(this.snapshot);
+  }
+
+  private get finished() { return terminal(this.snapshot.phase); }
+  private get entry() { return this.snapshot.entries[this.fileIndex]; }
+
+  private async request(path: string) {
+    let response: Response;
+    try {
+      response = await fetch(new URL(path, this.base), {
+        method: 'POST', credentials: 'omit', cache: 'no-store', signal: this.abort.signal, redirect: 'error',
+      });
+    } catch (error) {
+      if (this.finished) throw error;
+      throw new Error('The signaling service could not be reached.');
+    }
+    if (!response.ok) {
+      if (response.status === 429) throw new Error('Too many invitations. Try again shortly.');
+      throw new Error('The signaling service is unavailable.');
+    }
+    return response.json();
+  }
+
+  async start(filesOrInvite: File[] | string) {
+    this.update({ phase: 'connecting' });
+    try {
+      if (!window.isSecureContext || typeof RTCPeerConnection !== 'function' || typeof Worker !== 'function') {
+        throw new Error('Open SendUncut using HTTPS in a browser with WebRTC support.');
+      }
+      if (this.role === 'sender' && Array.isArray(filesOrInvite)) {
+        this.files = filesOrInvite;
+        const entries = readManifest(this.files.map((file, id) => ({ id, name: file.name, size: file.size })));
+        const created = await this.request('/v1/sessions');
+        const proof = toHex(crypto.getRandomValues(new Uint8Array(32)));
+        if (!idPattern.test(created.id) || !tokenPattern.test(created.senderToken) || !tokenPattern.test(created.inviteToken)) {
+          throw new Error('The signaling service returned invalid session details.');
+        }
+        this.credentials = { id: created.id, token: created.senderToken, proof };
+        const invite = new URL(location.href);
+        invite.search = '';
+        invite.hash = new URLSearchParams({ room: created.id, invite: created.inviteToken, proof }).toString();
+        this.update({ entries, total: entries.reduce((total, entry) => total + entry.size, 0), invite: invite.href, expiresAt: created.expiresAt });
+      } else if (this.role === 'receiver' && typeof filesOrInvite === 'string') {
+        this.credentials = parseInvite(filesOrInvite);
+      } else {
+        throw new Error('Invalid transfer selection.');
+      }
+      const { iceServers } = await this.request('/v1/ice');
+      if (!Array.isArray(iceServers) || iceServers.some((server) => typeof server?.urls !== 'string' || !/^stuns?:/.test(server.urls))) {
+        throw new Error('Invalid direct connection configuration.');
+      }
+      if (this.finished) return;
+      this.peer = new RTCPeerConnection({ iceServers });
+      this.peer.onconnectionstatechange = () => {
+        if (this.peer?.connectionState === 'failed') this.fail('A direct connection could not be maintained.');
+      };
+      if (this.role === 'sender') this.attach(this.peer.createDataChannel('senduncut-v1', { ordered: true }));
+      else this.peer.ondatachannel = ({ channel }) => this.attach(channel);
+      const url = new URL('/v1/signal', this.base);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      this.openSignal(url);
+    } catch (error) {
+      this.fail(reason(error));
+    }
+  }
+
+  private openSignal(url: URL) {
+    const socket = new WebSocket(url);
+    this.signalSocket = socket;
+    socket.onopen = () => this.sendSignal({
+      type: 'JOIN', id: this.credentials?.id, token: this.credentials?.token, role: this.role,
+    });
+    socket.onclose = () => {
+      if (!this.finished && this.data?.readyState !== 'open') this.fail('The invitation expired or the other person went offline.');
+    };
+    socket.onmessage = ({ data }) => {
+      this.signalQueue = this.signalQueue.then(() => this.handleSignal(JSON.parse(data))).catch((error) => this.fail(reason(error)));
+    };
+  }
+
+  private sendSignal(value: Record<string, unknown>) {
+    if (this.signalSocket?.readyState !== WebSocket.OPEN) throw new Error('Signaling disconnected.');
+    this.signalSocket.send(JSON.stringify(value));
+  }
+
+  private async handleSignal(message: Signal) {
+    const peer = this.peer;
+    if (!peer || this.finished) return;
+    switch (message.type) {
+      case 'JOINED':
+        this.update({ phase: 'waiting' });
+        this.signalHeartbeat = setInterval(() => {
+          if (this.signalSocket?.readyState === WebSocket.OPEN) this.sendSignal({ type: 'HEARTBEAT' });
+        }, 20_000);
+        break;
+      case 'PEER_READY':
+        if (this.role === 'sender') this.update({ phase: 'approval' });
+        break;
+      case 'APPROVE':
+        this.update({ phase: 'connecting' });
+        this.connectionTimer = setTimeout(() => this.fail('A direct connection could not be established on these networks.'), 45_000);
+        if (this.role === 'sender') {
+          await peer.setLocalDescription(await peer.createOffer());
+          await gather(peer);
+          if (!this.finished) this.sendSignal({ type: 'OFFER', description: peer.localDescription });
+        }
+        break;
+      case 'OFFER':
+        if (this.role !== 'receiver' || !message.description) throw new Error('Invalid connection offer.');
+        await peer.setRemoteDescription(message.description);
+        await peer.setLocalDescription(await peer.createAnswer());
+        await gather(peer);
+        if (!this.finished) this.sendSignal({ type: 'ANSWER', description: peer.localDescription });
+        break;
+      case 'ANSWER':
+        if (this.role !== 'sender' || !message.description) throw new Error('Invalid connection answer.');
+        await peer.setRemoteDescription(message.description);
+        break;
+      case 'PEER_OFFLINE':
+        if (this.data?.readyState !== 'open') throw new Error('The other person went offline.');
+        break;
+      case 'ERROR':
+        throw new Error('This invitation could not be opened.');
+    }
+  }
+
+  approve() {
+    if (this.role !== 'sender' || this.snapshot.phase !== 'approval') return;
+    try {
+      this.sendSignal({ type: 'APPROVE' });
+      this.update({ phase: 'connecting' });
+    } catch (error) { this.fail(reason(error)); }
+  }
+
+  private sendControl(type: string, properties: Record<string, unknown> = {}) {
+    if (this.data?.readyState !== 'open') throw new Error('The transfer connection is closed.');
+    const message = JSON.stringify({ v: VERSION, type, ...properties });
+    if (encoder.encode(message).byteLength > MAX_CONTROL) throw new Error('Transfer details exceed the protocol limit.');
+    this.data.send(message);
+  }
+
+  private attach(channel: RTCDataChannel) {
+    if (this.data && this.data !== channel || channel.label !== 'senduncut-v1' || !channel.ordered) {
+      channel.close();
+      return;
+    }
+    this.data = channel;
+    channel.binaryType = 'arraybuffer';
+    channel.onerror = () => this.fail('The direct transfer connection failed.');
+    channel.onclose = () => { if (!this.finished) this.fail('The other person closed the connection.'); };
+    channel.onopen = async () => {
+      clearTimeout(this.connectionTimer);
+      try {
+        if (!this.peer || !this.credentials) throw new Error('No authenticated peer is available.');
+        const code = await comparisonCode(this.peer, this.role, this.credentials);
+        const stats = await this.peer.getStats();
+        const transport = [...stats.values()].find((stat) => stat.type === 'transport' && stat.selectedCandidatePairId);
+        const pair = stats.get(transport?.selectedCandidatePairId);
+        const local = stats.get(pair?.localCandidateId)?.candidateType;
+        const remote = stats.get(pair?.remoteCandidateId)?.candidateType;
+        const path = local && remote ? (local === 'relay' || remote === 'relay' ? 'relay' : 'direct') : undefined;
+        if (path === 'relay') throw new Error('The selected connection would require a relay.');
+        if (!this.finished) this.update({ phase: 'compare', code, path });
+      } catch (error) { this.fail(reason(error)); }
+    };
+    channel.onmessage = ({ data }) => {
+      if (this.finished) return;
+      const size = typeof data === 'string' ? data.length : data.byteLength;
+      this.pendingBytes += size;
+      this.trackBuffer(this.pendingBytes + (this.batch?.byteLength ?? 0));
+      if (this.pendingBytes > BATCH_BYTES * 2 + MAX_CONTROL) return this.fail('The peer exceeded the receive window.');
+      this.queue = this.queue.then(async () => {
+        if (this.finished) return;
+        if (typeof data === 'string') await this.handleControl(readControl(data));
+        else if (data instanceof ArrayBuffer) await this.receiveChunk(data);
+        else throw new Error('Invalid transfer frame.');
+      }).catch((error) => this.fail(reason(error))).finally(() => { this.pendingBytes -= size; });
+    };
+  }
+
+  compare() {
+    if (this.snapshot.phase !== 'compare' || !this.snapshot.code || this.snapshot.approvedLocally) return;
+    try {
+      this.update({ approvedLocally: true });
+      this.sendControl('HELLO');
+      this.tryPair();
+    } catch (error) { this.fail(reason(error)); }
+  }
+
+  private tryPair() {
+    if (this.paired || !this.remoteCompared || !this.snapshot.approvedLocally) return;
+    this.paired = true;
+    if (this.role === 'sender') this.sendControl('MANIFEST', { entries: this.snapshot.entries });
+  }
+
+  async accept(openDestination: OpenDestination) {
+    if (this.role !== 'receiver' || this.snapshot.phase !== 'select-save' || this.openDestination) return;
+    this.openDestination = openDestination;
+    try {
+      await this.prepareReceiver();
+      if (this.finished) return;
+      this.started = performance.now();
+      this.update({ phase: 'running' });
+      this.sendControl('ACCEPT');
+    } catch (error) { this.fail(reason(error)); }
+  }
+
+  private async prepareReceiver() {
+    if (!this.openDestination || !this.entry) throw new Error('A file destination is missing.');
+    const writer = await this.openDestination(this.entry);
+    if (this.finished) {
+      await writer.abort();
+      return;
+    }
+    this.writer = writer;
+  }
+
+  private integrity() {
+    this.hash ??= new HashWorker();
+    return this.hash;
+  }
+
+  private trackBuffer(bytes: number) {
+    if (bytes > this.snapshot.peakBuffered) this.snapshot = { ...this.snapshot, peakBuffered: bytes };
+  }
+
+  private progress(added: number, force = false) {
+    this.snapshot = { ...this.snapshot, bytes: this.snapshot.bytes + added };
+    const now = performance.now();
+    if (force || now - this.lastUpdate >= 120) {
+      this.lastUpdate = now;
+      this.update({ elapsedMs: now - this.started });
+    }
+  }
+
+  private async sendBatch() {
+    const file = this.files[this.fileIndex];
+    const data = this.data;
+    if (this.finished) return;
+    if (!file || !data) throw new Error('The source file is unavailable.');
+    if (this.acknowledged === file.size) {
+      this.pendingDigest = await this.integrity().process('digest');
+      this.sendControl('FILE_END', { id: this.fileIndex, size: file.size, digest: this.pendingDigest });
+      return;
+    }
+    const end = Math.min(file.size, this.sent + BATCH_BYTES);
+    const buffer = await file.slice(this.sent, end).arrayBuffer();
+    if (this.finished) return;
+    if (buffer.byteLength !== end - this.sent) throw new Error('The source file changed during transfer.');
+    const bytes = new Uint8Array(buffer);
+    const negotiated = this.peer?.sctp?.maxMessageSize ?? 16 * 1024;
+    const chunkLimit = Math.min(CHUNK_BYTES, (negotiated || CHUNK_BYTES + FRAME_HEADER) - FRAME_HEADER);
+    if (chunkLimit <= 0) throw new Error('The peer cannot receive transfer frames.');
+    for (let cursor = 0; cursor < bytes.byteLength; cursor += chunkLimit) {
+      data.send(encodeChunk(this.fileIndex, this.sent + cursor, bytes.subarray(cursor, cursor + chunkLimit)));
+      this.trackBuffer(buffer.byteLength + data.bufferedAmount);
+    }
+    this.sent = end;
+    await this.integrity().process(buffer);
+  }
+
+  private async receiveChunk(buffer: ArrayBuffer) {
+    if (this.role !== 'receiver' || this.snapshot.phase !== 'running' || !this.entry || !this.writer) {
+      throw new Error('A chunk arrived before the destination was ready.');
+    }
+    const { id, offset, bytes } = decodeChunk(buffer);
+    const capacity = Math.min(this.entry.size - this.acknowledged, BATCH_BYTES);
+    if (id !== this.fileIndex || offset !== this.acknowledged + this.batchLength || this.batchLength + bytes.byteLength > capacity) {
+      throw new Error('Unexpected file offset or receive window.');
+    }
+    this.batch ??= new Uint8Array(capacity);
+    this.trackBuffer(this.pendingBytes + this.batch.byteLength);
+    this.batch.set(bytes, this.batchLength);
+    this.batchLength += bytes.byteLength;
+    if (this.batchLength !== capacity) return;
+    const batch = this.batch;
+    const size = batch.byteLength;
+    await this.writer.write(batch);
+    await this.integrity().process(batch.buffer);
+    this.acknowledged += size;
+    this.batchLength = 0;
+    this.batch = undefined;
+    this.progress(size);
+    if (!this.finished) this.sendControl('ACK', { id, offset: this.acknowledged });
+  }
+
+  private async handleControl(message: Control) {
+    if (message.type === 'CANCEL') {
+      this.update({ phase: 'canceled', message: 'The other person canceled the transfer.' });
+      this.teardown();
+      return;
+    }
+    if (message.type === 'HELLO' && !this.remoteCompared) {
+      this.remoteCompared = true;
+      this.tryPair();
+      return;
+    }
+    if (!this.paired) throw new Error('Confirm the matching verification code before sending files.');
+    if (message.type === 'MANIFEST' && this.role === 'receiver' && this.snapshot.phase === 'compare') {
+      const entries = readManifest(message.entries);
+      this.update({ entries, total: entries.reduce((sum, entry) => sum + entry.size, 0), phase: 'select-save' });
+      return;
+    }
+    if (message.type === 'ACCEPT' && this.role === 'sender' && this.snapshot.phase === 'compare') {
+      this.started = performance.now();
+      this.update({ phase: 'running' });
+      await this.sendBatch();
+      return;
+    }
+    if (this.snapshot.phase !== 'running') throw new Error('Unexpected transfer state.');
+    if (this.role === 'sender') await this.senderControl(message);
+    else await this.receiverControl(message);
+  }
+
+  private async senderControl(message: Control) {
+    if (message.type === 'ACK' && message.id === this.fileIndex && message.offset === this.sent && this.sent > this.acknowledged) {
+      this.progress(this.sent - this.acknowledged);
+      this.acknowledged = this.sent;
+      await this.sendBatch();
+      return;
+    }
+    if (message.type === 'VERIFIED' && message.id === this.fileIndex && this.pendingDigest && message.digest === this.pendingDigest) {
+      this.advance(this.pendingDigest);
+      this.pendingDigest = undefined;
+      if (this.entry) await this.sendBatch();
+      else {
+        this.sendControl('TRANSFER_END');
+        this.complete();
+      }
+      return;
+    }
+    throw new Error('Invalid acknowledgement or verification result.');
+  }
+
+  private async receiverControl(message: Control) {
+    if (message.type === 'TRANSFER_END' && !this.entry) return this.complete();
+    if (message.type !== 'FILE_END' || !this.entry || !this.writer || message.id !== this.fileIndex ||
+        message.size !== this.entry.size || this.acknowledged !== this.entry.size ||
+        typeof message.digest !== 'string' || !sha256Pattern.test(message.digest)) {
+      throw new Error('The file ended before all bytes arrived.');
+    }
+    const digest = await this.integrity().process('digest');
+    if (digest !== message.digest) throw new Error('The saved file failed its SHA-256 check.');
+    await this.writer.close();
+    this.writer = undefined;
+    const id = this.fileIndex;
+    this.advance(digest);
+    if (this.entry) await this.prepareReceiver();
+    if (!this.finished) this.sendControl('VERIFIED', { id, digest });
+  }
+
+  private advance(digest: string) {
+    this.fileIndex++;
+    this.sent = 0;
+    this.acknowledged = 0;
+    this.update({ completed: this.fileIndex, hashes: [...this.snapshot.hashes, digest] });
+  }
+
+  private complete() {
+    this.progress(0, true);
+    this.update({ phase: 'complete' });
+    if (this.role === 'receiver') this.teardown();
+    else setTimeout(() => this.teardown(), 2_000);
+  }
+
+  cancel() {
+    if (this.finished) return;
+    try { if (this.data?.readyState === 'open') this.sendControl('CANCEL'); } catch {}
+    this.update({ phase: 'canceled', message: 'Transfer canceled.' });
+    setTimeout(() => this.teardown(), 150);
+  }
+
+  dispose() {
+    if (!this.finished) this.cancel();
+    else this.teardown();
+  }
+
+  private fail(message: string) {
+    if (this.finished) return;
+    this.update({ phase: 'failed', message });
+    this.teardown();
+  }
+
+  private teardown() {
+    this.abort.abort();
+    clearInterval(this.signalHeartbeat);
+    clearTimeout(this.connectionTimer);
+    this.hash?.close();
+    this.data?.close();
+    this.peer?.close();
+    if (this.signalSocket?.readyState === WebSocket.OPEN) {
+      this.signalSocket.send(JSON.stringify({ type: 'LEAVE' }));
+    }
+    this.signalSocket?.close();
+    this.writer?.abort().catch(() => {});
+    this.writer = undefined;
+    this.files = [];
+    this.batch = undefined;
+  }
+}

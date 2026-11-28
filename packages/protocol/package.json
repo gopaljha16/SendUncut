@@ -1,0 +1,7 @@
+{
+  "name": "@senduncut/protocol",
+  "private": true,
+  "type": "module",
+  "exports": "./src/protocol.ts",
+  "scripts": { "test": "node --test" }
+}

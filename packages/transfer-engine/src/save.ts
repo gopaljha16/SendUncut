@@ -1,0 +1,55 @@
+import { FALLBACK_BYTES, type Entry } from '@senduncut/protocol';
+
+export { FALLBACK_BYTES };
+
+export type Destination = { write(bytes: Uint8Array<ArrayBuffer>): Promise<void>; close(): Promise<void>; abort(): Promise<void> };
+export type OpenDestination = (entry: Entry) => Promise<Destination>;
+type PickerWindow = Window & {
+  showSaveFilePicker?: (settings: { suggestedName: string }) => Promise<FileSystemFileHandle>;
+  showDirectoryPicker?: (settings: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
+};
+
+export function canSaveToDisk(count: number) {
+  const picker = window as PickerWindow;
+  return count === 1 ? Boolean(picker.showSaveFilePicker) : Boolean(picker.showDirectoryPicker);
+}
+
+export async function chooseDestination(entries: Entry[], useDownload: boolean, onDownload: (entry: Entry, blob: Blob) => void): Promise<OpenDestination> {
+  const picker = window as PickerWindow;
+  if (useDownload) {
+    const total = entries.reduce((sum, entry) => sum + entry.size, 0);
+    if (total > FALLBACK_BYTES) throw new Error('Use a desktop browser with direct disk saving for this transfer.');
+    return async (entry) => {
+      const chunks: Uint8Array<ArrayBuffer>[] = [];
+      return {
+        async write(bytes) { chunks.push(bytes); },
+        async close() { onDownload(entry, new Blob(chunks, { type: 'application/octet-stream' })); chunks.length = 0; },
+        async abort() { chunks.length = 0; },
+      };
+    };
+  }
+  if (entries.length === 1 && picker.showSaveFilePicker) {
+    const handle = await picker.showSaveFilePicker({ suggestedName: entries[0].name });
+    return async () => handle.createWritable();
+  }
+  if (entries.length > 1 && picker.showDirectoryPicker) {
+    const directory = await picker.showDirectoryPicker({ mode: 'readwrite' });
+    return async (entry) => {
+      const extensionIndex = entry.name.lastIndexOf('.');
+      const extension = extensionIndex > 0 ? entry.name.slice(extensionIndex) : '';
+      const stem = extension ? entry.name.slice(0, extensionIndex) : entry.name;
+      for (let suffix = 0; suffix < 1_000; suffix++) {
+        const name = suffix ? stem + ' (' + suffix + ')' + extension : entry.name;
+        try {
+          await directory.getFileHandle(name);
+        } catch (error) {
+          if (error instanceof DOMException && error.name === 'TypeMismatchError') continue;
+          if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error;
+          return (await directory.getFileHandle(name, { create: true })).createWritable();
+        }
+      }
+      throw new Error('Could not find an unused name in the destination folder.');
+    };
+  }
+  throw new Error('This browser cannot save these files directly to disk.');
+}

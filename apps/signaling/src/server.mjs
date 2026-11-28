@@ -2,6 +2,7 @@ import Fastify from 'fastify';
 import { WebSocket, WebSocketServer } from 'ws';
 import { pathToFileURL } from 'node:url';
 import { idPattern, roomStore } from './rooms.mjs';
+import { mountStatic } from './static.mjs';
 
 const MAX_MESSAGE = 48 * 1024;
 const OPEN = WebSocket.OPEN;
@@ -14,7 +15,7 @@ const emit = (socket, body) => {
   socket.send(JSON.stringify(body));
 };
 
-export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [] } = {}) {
+export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir } = {}) {
   if (!origins?.length) throw new Error('Configure at least one allowed browser origin.');
   if (stunUrls.some((url) => !/^stuns?:[^/\s]+$/.test(url))) throw new Error('Expected direct-only STUN URLs.');
   const allowed = new Set(origins.map((origin) => new URL(origin).origin));
@@ -66,6 +67,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
     const room = rooms.create();
     return room ? reply.code(201).send(room) : reply.code(503).send({ error: 'All session slots are in use.' });
   });
+  if (staticDir) mountStatic(app, staticDir);
 
   app.server.on('upgrade', (request, socket, head) => {
     if (request.url !== '/v1/signal' || !allowed.has(request.headers.origin)) {
@@ -154,10 +156,14 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { ALLOWED_ORIGINS = 'http://localhost:3000', PORT = '8787', HOST = '127.0.0.1', STUN_URLS = '' } = process.env;
+  const {
+    ALLOWED_ORIGINS = 'http://localhost:3000,http://127.0.0.1:3000', PORT = '8787',
+    HOST = '127.0.0.1', STUN_URLS = '', STATIC_DIR,
+  } = process.env;
   const app = buildSignaling({
     origins: ALLOWED_ORIGINS.split(',').map((entry) => entry.trim()).filter(Boolean),
     stunUrls: STUN_URLS.split(',').map((entry) => entry.trim()).filter(Boolean),
+    staticDir: STATIC_DIR,
   });
   await app.listen({ host: HOST, port: Number(PORT) });
   console.log('SendUncut signaling listening on port ' + PORT);

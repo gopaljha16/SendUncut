@@ -18,6 +18,8 @@ jobs:
       - run: pnpm lint
       - run: pnpm typecheck
       - run: pnpm test:signal
+      - run: pnpm test:protocol
       - run: pnpm build
       - run: pnpm exec playwright install --with-deps chromium --only-shell
       - run: pnpm test:foundation
+      - run: pnpm test:transfer

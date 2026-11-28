@@ -13,6 +13,8 @@
     "test:foundation": "node --test tests/foundation.test.mjs",
     "signal": "corepack pnpm --filter @senduncut/signaling start",
     "test:signal": "corepack pnpm --filter @senduncut/signaling test",
+    "test:protocol": "corepack pnpm --filter @senduncut/protocol test",
+    "test:transfer": "node --test tests/transfer.test.mjs",
     "spike": "node spike/server.mjs",
     "test:spike": "node --test spike/spike.test.mjs"
   },

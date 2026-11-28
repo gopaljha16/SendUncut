@@ -30,6 +30,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@senduncut/transfer-engine':
+        specifier: workspace:*
+        version: link:../../packages/transfer-engine
       next:
         specifier: 16.4.6
         version: 16.4.6(@babel/core@7.29.16)(@types/node@24.19.4)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
@@ -64,6 +67,17 @@ importers:
       typescript:
         specifier: 5.9.3
         version: 5.9.3
+
+  packages/protocol: {}
+
+  packages/transfer-engine:
+    dependencies:
+      '@noble/hashes':
+        specifier: 2.4.0
+        version: 2.4.0
+      '@senduncut/protocol':
+        specifier: workspace:*
+        version: link:../protocol
 
 packages:
 

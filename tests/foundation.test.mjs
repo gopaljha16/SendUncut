@@ -37,7 +37,7 @@ test('the static export supports keyboard navigation and keeps private routes ou
   await page.getByRole('link', { name: 'Start a transfer' }).focus();
   await page.keyboard.press('Enter');
   await page.waitForURL('**/transfer/');
-  await page.getByRole('heading', { name: 'Private transfer' }).waitFor();
+  await page.getByRole('heading', { name: /Private transfer|Send original files/ }).waitFor();
   assert.match(await page.locator('meta[name=robots]').getAttribute('content'), /noindex/);
   assert.equal(await page.locator('meta[name=referrer]').getAttribute('content'), 'no-referrer');
 });

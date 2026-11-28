@@ -1,0 +1,7 @@
+{
+  "name": "@senduncut/transfer-engine",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/session.ts", "./save": "./src/save.ts" },
+  "dependencies": { "@noble/hashes": "2.4.0", "@senduncut/protocol": "workspace:*" }
+}
