@@ -24,5 +24,6 @@ jobs:
           docker run --rm -d --name senduncut-check -p 127.0.0.1:8787:8787 \
             -e NODE_ENV=development -e ALLOWED_ORIGINS=http://127.0.0.1:8787 senduncut:check
           trap 'docker logs senduncut-check; docker stop senduncut-check' EXIT
-          curl --retry 20 --retry-connrefused --fail http://127.0.0.1:8787/readyz
+          curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 4 \
+            --fail --silent --show-error http://127.0.0.1:8787/readyz
           curl --fail --silent --output /dev/null http://127.0.0.1:8787/
