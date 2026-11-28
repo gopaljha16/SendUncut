@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import { WebSocket } from 'ws';
 
 const statusTimeout = AbortSignal.timeout(30_000);
@@ -45,3 +46,7 @@ try {
   socket.terminate();
 }
 console.log('Production frontend, HTTPS signaling and WSS authentication passed.');
+execFileSync(process.execPath, ['--test', 'tests/transfer.test.mjs'], {
+  stdio: 'inherit',
+  env: { ...process.env, TRANSFER_TEST_HOSTED: '1' },
+});

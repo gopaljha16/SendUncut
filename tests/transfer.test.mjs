@@ -39,14 +39,15 @@ async function digest(path) {
 
 const size = Number(process.env.TRANSFER_TEST_BYTES ?? 16_777_219);
 const tlsTest = process.env.TRANSFER_TEST_TLS === '1';
+const hosted = process.env.TRANSFER_TEST_HOSTED === '1';
 const testTimeout = Number(process.env.TRANSFER_TEST_TIMEOUT_MS ?? 900_000);
 
 test('approved and verified browsers transfer ' + size + ' bytes to disk', { timeout: testTimeout }, async (t) => {
   assert.ok(Number.isSafeInteger(size) && size >= 0);
   await mkdir('.local', { recursive: true });
   const folder = await mkdtemp(join('.local', 'production-flow-'));
-  const port = await allocatePort();
-  const origin = (tlsTest ? 'https:' : 'http:') + '//127.0.0.1:' + port;
+  const port = hosted ? undefined : await allocatePort();
+  const origin = hosted ? new URL(process.env.NEXT_PUBLIC_SITE_URL).origin : (tlsTest ? 'https:' : 'http:') + '//127.0.0.1:' + port;
   let server;
   let signaling;
   let browser;
@@ -57,7 +58,10 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
   const output = resolve(process.env.TRANSFER_TEST_BUILD || 'apps/web/out');
   let https;
   let signalOrigin;
-  if (tlsTest) {
+  if (hosted) {
+    signalOrigin = new URL(process.env.NEXT_PUBLIC_SIGNAL_URL).origin;
+    assert.ok([origin, signalOrigin].every((value) => value.startsWith('https://')));
+  } else if (tlsTest) {
     const signalPort = await allocatePort();
     signalOrigin = 'https://127.0.0.1:' + signalPort;
     const key = resolve(folder, 'key.pem');
@@ -72,11 +76,13 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
     signaling = buildSignaling({ origins: [origin], https });
     await signaling.listen({ host: '127.0.0.1', port: signalPort });
   }
-  server = buildSignaling({ origins: [origin], staticDir: output, https });
-  await server.listen({ host: '127.0.0.1', port });
+  if (!hosted) {
+    server = buildSignaling({ origins: [origin], staticDir: output, https });
+    await server.listen({ host: '127.0.0.1', port });
+  }
   browser = await chromium.launch();
-  const sender = await (await browser.newContext({ ignoreHTTPSErrors: tlsTest })).newPage();
-  const receiverContext = await browser.newContext({ ignoreHTTPSErrors: tlsTest });
+  const sender = await (await browser.newContext({ ignoreHTTPSErrors: tlsTest && !hosted })).newPage();
+  const receiverContext = await browser.newContext({ ignoreHTTPSErrors: tlsTest && !hosted });
   // Headless Chromium substitutes a disk-backed handle for the interactive OS picker.
   await receiverContext.addInitScript(() => {
     window.showSaveFilePicker = async ({ suggestedName }) =>
@@ -109,9 +115,9 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
   const expected = await digest(source);
 
   await sender.goto(origin + '/transfer/');
-  if (tlsTest) {
+  if (signalOrigin) {
     const policy = await sender.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
-    assert.match(policy ?? '', /wss:\/\/127\.0\.0\.1/);
+    assert.ok(policy?.includes(signalOrigin.replace(/^https:/, 'wss:')));
   }
   await sender.getByLabel('Choose files').setInputFiles([excludedSource, source]);
   await sender.getByRole('button', { name: 'Create invitation' }).click();
@@ -121,6 +127,7 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
     const qr = document.querySelector('canvas[aria-label="QR code for the private invitation"]');
     return qr?.getContext('2d')?.getImageData(0, 0, 1, 1).data[3] === 255;
   });
+  assert.equal(new URL(invite).origin, origin);
   await receiver.goto(invite);
   await receiver.getByRole('button', { name: 'Join transfer' }).click();
   assert.equal(await receiver.getByText(name, { exact: true }).count(), 0);
@@ -170,7 +177,7 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
   const saved = join(folder, 'received.bin');
   await (await event).saveAs(saved);
   assert.equal(await digest(saved), expected);
-  assert.ok(!tlsTest || secureSocket, 'The split-origin export should use WSS.');
+  assert.ok(!signalOrigin || secureSocket, 'The export should use the configured WSS endpoint.');
   assert.equal(await receiver.evaluate(async () => {
     const directory = await navigator.storage.getDirectory();
     try { await directory.getFileHandle('excluded.bin'); return true; }
