@@ -11,7 +11,7 @@ export type Snapshot = {
   expiresAt?: number; bytes: number; total: number; completed: number; path?: 'direct' | 'relay';
   elapsedMs: number; peakBuffered: number; hashes: string[]; message?: string;
   bytesPerSecond?: number; etaSeconds?: number;
-  paused?: boolean; pausedLocally?: boolean; connection?: 'reconnecting' | 'signaling';
+  resumable?: boolean; paused?: boolean; pausedLocally?: boolean; connection?: 'reconnecting' | 'signaling';
 };
 type Credential = { id: string; token: string; proof: string };
 type Signal = { type: string; description?: RTCSessionDescriptionInit; reconnectToken?: string };
@@ -44,7 +44,7 @@ class HashWorker {
     this.worker.onerror = () => this.close(new Error('The file integrity worker failed.'));
   }
 
-  process(data: ArrayBuffer | 'digest'): Promise<string> {
+  process(data: ArrayBuffer | 'digest' | 'prefix'): Promise<string> {
     if (this.failure) return Promise.reject(this.failure);
     if (this.current) return Promise.reject(new Error('A hash update is already running.'));
     return new Promise((resolve, reject) => {
@@ -286,7 +286,7 @@ export class TransferSession {
     }
     if (state !== 'failed' && state !== 'disconnected') return;
     if (!this.dataOpened) {
-      if (state === 'failed') this.fail('A direct connection could not be established.');
+      if (state === 'failed') this.fail('These networks could not connect directly. Try a mobile hotspot and create a new invitation.');
       return;
     }
     if (this.iceDeadline) return;
@@ -327,7 +327,7 @@ export class TransferSession {
       case 'APPROVE':
         if (this.dataOpened) break;
         this.update({ phase: 'connecting' });
-        this.connectionTimer = setTimeout(() => this.fail('A direct connection could not be established on these networks.'), 45_000);
+        this.connectionTimer = setTimeout(() => this.fail('These networks could not connect directly. Try a mobile hotspot and create a new invitation.'), 45_000);
         if (this.role === 'sender') {
           await peer.setLocalDescription(await peer.createOffer());
           await gather(peer);
@@ -421,7 +421,7 @@ export class TransferSession {
     if (this.snapshot.phase !== 'compare' || !this.snapshot.code || this.snapshot.approvedLocally) return;
     try {
       this.update({ approvedLocally: true });
-      this.sendControl('HELLO');
+      this.sendControl('HELLO', { resumable: true });
       this.tryPair();
     } catch (error) { this.fail(reason(error)); }
   }
@@ -447,9 +447,14 @@ export class TransferSession {
       this.selectEntries(ids);
       await this.prepareReceiver();
       if (this.finished) return;
+      const prefix = this.writer?.prefix;
+      const offset = prefix?.size ?? 0;
+      const proof = prefix && offset ? await this.hashPrefix(prefix, offset) : undefined;
+      if (this.finished) return;
+      this.acknowledged = offset;
       this.started = performance.now();
-      this.update({ phase: 'running' });
-      this.sendControl('ACCEPT', { credit: CREDIT_BYTES, ids });
+      this.update({ phase: 'running', bytes: offset });
+      this.sendControl('ACCEPT', { credit: CREDIT_BYTES, ids, offset, proof });
     } catch (error) { this.fail(reason(error)); }
   }
 
@@ -466,6 +471,16 @@ export class TransferSession {
   private integrity() {
     this.hash ??= new HashWorker();
     return this.hash;
+  }
+
+  private async hashPrefix(file: File, length: number) {
+    for (let offset = 0; offset < length; offset += BATCH_BYTES) {
+      if (this.finished) throw new Error('Transfer stopped.');
+      const block = await file.slice(offset, Math.min(length, offset + BATCH_BYTES)).arrayBuffer();
+      if (this.finished) throw new Error('Transfer stopped.');
+      await this.integrity().process(block);
+    }
+    return this.integrity().process('prefix');
   }
 
   private trackBuffer(bytes: number) {
@@ -558,6 +573,7 @@ export class TransferSession {
     }
     if (message.type === 'HELLO' && !this.remoteCompared) {
       this.remoteCompared = true;
+      this.update({ resumable: message.resumable === true });
       this.tryPair();
       return;
     }
@@ -570,8 +586,21 @@ export class TransferSession {
     if (message.type === 'ACCEPT' && this.role === 'sender' && this.snapshot.phase === 'compare') {
       if (message.credit !== CREDIT_BYTES) throw new Error('The recipient offered an invalid receive window.');
       this.files = this.selectEntries(message.ids).map((entry) => this.files[entry.id]);
+      const offset = message.offset === undefined ? 0 : message.offset;
+      if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > this.files[0].size ||
+          (offset !== this.files[0].size && offset % BATCH_BYTES !== 0)) throw new Error('Invalid checkpoint offset.');
+      if (offset) {
+        if (this.files.length !== 1 || !this.snapshot.resumable || typeof message.proof !== 'string' ||
+            !sha256Pattern.test(message.proof)) throw new Error('Invalid checkpoint proof.');
+        if (await this.hashPrefix(this.files[0], offset) !== message.proof) {
+          this.sendControl('CHECKPOINT_MISMATCH');
+          throw new Error('The saved partial file differs from the source.');
+        }
+        this.sent = this.acknowledged = offset;
+      }
+      if (this.finished) return;
       this.started = performance.now();
-      this.update({ phase: 'running' });
+      this.update({ phase: 'running', bytes: offset });
       await this.pump();
       return;
     }
@@ -610,6 +639,7 @@ export class TransferSession {
   }
 
   private async receiverControl(message: Control) {
+    if (message.type === 'CHECKPOINT_MISMATCH') throw new Error('The saved partial file differs from the source. Choose the correct file or a new destination.');
     if (message.type === 'TRANSFER_END' && !this.entry) return this.complete();
     if (message.type !== 'FILE_END' || !this.entry || !this.writer || message.id !== this.entry.id ||
         message.size !== this.entry.size || this.acknowledged !== this.entry.size ||
@@ -619,6 +649,14 @@ export class TransferSession {
     const digest = await this.integrity().process('digest');
     if (digest !== message.digest) throw new Error('The saved file failed its SHA-256 check.');
     await this.writer.close();
+    if (this.writer?.savedFile) {
+      const saved = await this.writer.savedFile();
+      if (saved.size !== this.entry.size || await this.hashPrefix(saved, saved.size) !== digest) {
+        throw new Error('The saved file changed. Its final SHA-256 check failed.');
+      }
+      await this.integrity().process('digest');
+    }
+    if (this.finished) return;
     this.writer = undefined;
     const id = this.entry.id;
     this.advance(digest);

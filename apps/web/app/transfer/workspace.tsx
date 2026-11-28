@@ -112,12 +112,13 @@ export default function Workspace() {
     }
   }
 
-  async function chooseSave(useDownload: boolean) {
+  async function chooseSave(useDownload: boolean, resumable = false) {
     if (!snapshot || !saveModule.current || busy || !selected.length) return;
     setBusy(true);
     setMessage('');
     try {
-      const open = await saveModule.current.chooseDestination(selected, useDownload, (entry, blob) => {
+      const open = resumable ? await saveModule.current.chooseResumableDestination(selected[0])
+        : await saveModule.current.chooseDestination(selected, useDownload, (entry, blob) => {
         const url = URL.createObjectURL(blob);
         objectUrls.current.push(url);
         setDownloads((previous) => [...previous, { id: entry.id, name: entry.name, url }]);
@@ -150,13 +151,13 @@ export default function Workspace() {
     } catch { setMessage('The browser could not keep the screen awake. Keep this tab open.'); }
   }
 
-  function reset() {
+  function reset(keepFiles = false) {
     current.current?.dispose();
     current.current = null;
     objectUrls.current.splice(0).forEach((url) => URL.revokeObjectURL(url));
     setDownloads([]);
     setSnapshot(undefined);
-    setFiles([]);
+    if (!keepFiles) setFiles([]);
     setExcluded(new Set());
     setRole(undefined);
     setMessage('');
@@ -177,7 +178,7 @@ export default function Workspace() {
       <button type="button" className="button" disabled={busy} onClick={() => start('receiver')}>Join transfer</button>
     </> : <>
       <h1>Send original files</h1>
-      <p>Choose files and share a private invitation with one person. Keep both tabs online until the transfer finishes.</p>
+      <p>Keep both tabs open until the transfer finishes. After a refresh, create a new invitation. A recipient using checkpoint saving can continue a single file from its last saved checkpoint.</p>
       <div className={'drop-target' + (dragging ? ' dragging' : '')}
         onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
         onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
@@ -243,7 +244,11 @@ export default function Workspace() {
             onClick={() => chooseSave(false)}>{directorySave ? 'Choose destination folder' : 'Choose save location'}</button>
           : selectedSize <= saveCapability.downloadLimit ? <button type="button" className="button" disabled={busy}
             onClick={() => chooseSave(true)}>Prepare downloads</button>
-            : <p>This browser cannot save a transfer this large. Open the invitation in desktop Chrome or Edge.</p>}
+            : <p>This browser cannot save a transfer this large. Ask the sender for a new invitation and open it in desktop Chrome or Edge.</p>}
+        {selected.length === 1 && !directorySave && diskSave && snapshot.resumable && <>
+          <button type="button" className="button secondary" disabled={busy} onClick={() => chooseSave(false, true)}>Save with checkpoints</button>
+          <p>Choose an empty file or your previous partial download. If either tab closes, use a fresh invitation and select the same file here. Keep it until both people see Transfer verified. Checking a large file can take time.</p>
+        </>}
       </>}
       {['running', 'complete'].includes(phase ?? '') && <>
         <label className="field-label" htmlFor="transfer-progress">{formatBytes(snapshot.bytes)} of {formatBytes(snapshot.total)}</label>
@@ -273,7 +278,9 @@ export default function Workspace() {
         </button>
       </div>}
       {active && <button type="button" className="text-button cancel" onClick={() => current.current?.cancel()}>Cancel transfer</button>}
-      {!active && <button type="button" className="button secondary" onClick={reset}>Start over</button>}
+      {phase === 'failed' && role === 'receiver' && <p>Ask the sender for a fresh invitation. Open it to try again.</p>}
+      {!active && <button type="button" className="button secondary" onClick={() => reset(phase === 'failed' && role === 'sender')}>
+        {phase === 'failed' && role === 'sender' ? 'Retry with selected files' : 'Start over'}</button>}
     </>}
     {(!snapshot || phase === 'complete') && <LocalHistory
       key={phase ?? 'idle'} result={phase === 'complete' ? { bytes: snapshot!.bytes, count: snapshot!.completed } : undefined} />}

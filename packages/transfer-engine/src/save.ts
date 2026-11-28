@@ -1,13 +1,47 @@
-import { FALLBACK_BYTES, type Entry } from '@senduncut/protocol';
+import { BATCH_BYTES, FALLBACK_BYTES, type Entry } from '@senduncut/protocol';
 
 export { FALLBACK_BYTES };
 
-export type Destination = { write(bytes: Uint8Array<ArrayBuffer>): Promise<void>; close(): Promise<void>; abort(): Promise<void> };
+export type Destination = { prefix?: File; savedFile?(): Promise<File>; write(bytes: Uint8Array<ArrayBuffer>): Promise<void>; close(): Promise<void>; abort(): Promise<void> };
 export type OpenDestination = (entry: Entry) => Promise<Destination>;
 type PickerWindow = Window & {
   showSaveFilePicker?: (settings: { suggestedName: string }) => Promise<FileSystemFileHandle>;
   showDirectoryPicker?: (settings: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
 };
+
+export async function chooseResumableDestination(entry: Entry): Promise<OpenDestination> {
+  const handle = await (window as PickerWindow).showSaveFilePicker!({ suggestedName: entry.name });
+  return async () => {
+    const settings = { keepExistingData: true, mode: 'exclusive' };
+    let writer = await handle.createWritable(settings);
+    try {
+      const prefix = await handle.getFile();
+      if (prefix.size > entry.size || (prefix.size !== entry.size && prefix.size % BATCH_BYTES !== 0)) {
+        throw new Error('Choose the saved partial file from this transfer or an empty destination.');
+      }
+      let position = prefix.size;
+      let checkpoint = position;
+      await writer.seek(position);
+      return {
+        prefix, savedFile: () => handle.getFile(),
+        async write(bytes) {
+          await writer.write(bytes);
+          position += bytes.length;
+          // Grow the checkpoint interval to bound repeated copies of existing bytes.
+          if (position < entry.size && position - checkpoint >= Math.max(8 * BATCH_BYTES, checkpoint / 4)) {
+            await writer.close();
+            writer = await handle.createWritable(settings);
+            if ((await handle.getFile()).size !== position) throw new Error('The destination changed between checkpoints.');
+            await writer.seek(position);
+            checkpoint = position;
+          }
+        },
+        close: () => writer.close(),
+        abort: () => writer.abort(),
+      };
+    } catch (error) { await writer.abort(); throw error; }
+  };
+}
 
 export function canSaveToDisk(count: number) {
   const picker = window as PickerWindow;

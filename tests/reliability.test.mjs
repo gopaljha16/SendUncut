@@ -8,6 +8,82 @@ import { test } from 'node:test';
 import { chromium } from 'playwright';
 import { buildSignaling } from '../apps/signaling/src/server.mjs';
 
+test('single-file checkpoints survive reload and reject a different source', { timeout: 180_000 }, async (t) => {
+  const reservation = createServer().listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const port = reservation.address().port;
+  await new Promise((done) => reservation.close(done));
+  const origin = 'http://127.0.0.1:' + port;
+  const app = buildSignaling({ origins: [origin], staticDir: resolve('apps/web/out') });
+  t.after(() => app.close());
+  await app.listen({ host: '127.0.0.1', port });
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const sender = await browser.newPage();
+  const receiver = await browser.newPage();
+  await receiver.addInitScript(() => {
+    window.showSaveFilePicker = async () => {
+      const handle = await (await navigator.storage.getDirectory()).getFileHandle('checkpoint.bin', { create: true });
+      return {
+        getFile: () => handle.getFile(),
+        async createWritable(options) {
+          const stream = await handle.createWritable(options);
+          return {
+            async write(data) {
+              if (window.diskFailure) throw new DOMException('Write refused', window.diskFailure);
+              await new Promise((done) => setTimeout(done, 90));
+              await stream.write(data);
+            },
+            seek: (position) => stream.seek(position), close: () => stream.close(), abort: () => stream.abort(),
+          };
+        },
+      };
+    };
+  });
+  const original = randomBytes(20 * 1024 * 1024 + 7);
+  const pair = async (bytes) => {
+    await sender.goto(origin + '/transfer/');
+    await sender.getByLabel('Choose files').setInputFiles({ name: 'source.bin', mimeType: 'application/octet-stream', buffer: bytes });
+    await sender.getByRole('button', { name: 'Create invitation' }).click();
+    await receiver.goto(await sender.getByLabel('Private invitation link').inputValue());
+    await receiver.getByRole('button', { name: 'Join transfer' }).click();
+    await sender.getByRole('button', { name: 'Approve recipient' }).click();
+    for (const page of [sender, receiver]) await page.getByRole('button', { name: 'Codes match' }).click();
+  };
+  const save = () => receiver.getByRole('button', { name: 'Save with checkpoints' }).click();
+  const saved = () => receiver.evaluate(async () => {
+    const handle = await (await navigator.storage.getDirectory()).getFileHandle('checkpoint.bin');
+    const file = await handle.getFile();
+    const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
+    return { size: file.size, hash: Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('') };
+  });
+  await pair(original);
+  await save();
+  await receiver.waitForFunction(() => Number(document.querySelector('progress')?.value) >= 8 * 1024 * 1024);
+  await receiver.reload();
+  const partial = await saved();
+  assert.ok(partial.size > 0 && partial.size < original.length);
+  const altered = Buffer.from(original);
+  altered[0] ^= 1;
+  await pair(altered);
+  await save();
+  await sender.getByText('The saved partial file differs from the source.', { exact: true }).waitFor();
+  assert.deepEqual(await saved(), partial);
+  for (const [failure, message] of [['QuotaExceededError', /out of space/], ['NotAllowedError', /lost permission/]]) {
+    await receiver.reload();
+    await pair(original);
+    await receiver.evaluate((name) => { window.diskFailure = name; }, failure);
+    await save();
+    await receiver.getByRole('alert').filter({ hasText: message }).waitFor();
+    assert.deepEqual(await saved(), partial);
+  }
+  await receiver.reload();
+  await pair(original);
+  await save();
+  await Promise.all([sender, receiver].map((page) => page.getByRole('heading', { name: 'Transfer verified' }).waitFor()));
+  assert.deepEqual(await saved(), { size: original.length, hash: createHash('sha256').update(original).digest('hex') });
+});
+
 test('an approved folder transfer reconnects, pauses and saves an optional local summary', { timeout: 240_000 }, async (t) => {
   await mkdir('.local', { recursive: true });
   const folder = await mkdtemp(join('.local', 'folder-proof-'));
