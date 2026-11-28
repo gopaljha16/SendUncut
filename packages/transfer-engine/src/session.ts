@@ -11,6 +11,7 @@ export type Snapshot = {
   expiresAt?: number; bytes: number; total: number; completed: number; path?: 'direct' | 'relay';
   elapsedMs: number; peakBuffered: number; hashes: string[]; message?: string;
   bytesPerSecond?: number; etaSeconds?: number;
+  paused?: boolean; pausedLocally?: boolean; connection?: 'reconnecting' | 'signaling';
 };
 type Credential = { id: string; token: string; proof: string };
 type Signal = { type: string; description?: RTCSessionDescriptionInit; reconnectToken?: string };
@@ -69,8 +70,8 @@ export function parseInvite(value: string): Credential {
   return { id, token, proof };
 }
 
-function fingerprint(description: RTCSessionDescription | null) {
-  const values = new Set([...description?.sdp.matchAll(/^a=fingerprint:sha-256 ([A-F0-9:]{95})\r?$/gim) ?? []]
+function fingerprint(description: RTCSessionDescriptionInit | null) {
+  const values = new Set([...description?.sdp?.matchAll(/^a=fingerprint:sha-256 ([A-F0-9:]{95})\r?$/gim) ?? []]
     .map((match) => match[1].toLowerCase()));
   if (values.size !== 1) throw new Error('The peer fingerprint could not be validated.');
   return [...values][0];
@@ -131,6 +132,16 @@ export class TransferSession {
   private peer?: RTCPeerConnection;
   private data?: RTCDataChannel;
   private signalHeartbeat?: ReturnType<typeof setInterval>;
+  private signalRetry?: ReturnType<typeof setTimeout>;
+  private iceRetry?: ReturnType<typeof setTimeout>;
+  private iceDeadline?: ReturnType<typeof setTimeout>;
+  private reconnectToken?: string;
+  private signalFailures = 0;
+  private signalReady = false;
+  private dataOpened = false;
+  private trustedRemoteFingerprint?: string;
+  private pausedLocally = false;
+  private pausedRemotely = false;
   private connectionTimer?: ReturnType<typeof setTimeout>;
   private signalQueue = Promise.resolve();
   private queue = Promise.resolve();
@@ -216,9 +227,7 @@ export class TransferSession {
       }
       if (this.finished) return;
       this.peer = new RTCPeerConnection({ iceServers });
-      this.peer.onconnectionstatechange = () => {
-        if (this.peer?.connectionState === 'failed') this.fail('A direct connection could not be maintained.');
-      };
+      this.peer.onconnectionstatechange = () => this.onPeerState();
       if (this.role === 'sender') this.attach(this.peer.createDataChannel('senduncut-v1', { ordered: true }));
       else this.peer.ondatachannel = ({ channel }) => this.attach(channel);
       const url = new URL('/v1/signal', this.base);
@@ -229,17 +238,32 @@ export class TransferSession {
     }
   }
 
-  private openSignal(url: URL) {
+  private openSignal(url: URL, reconnect = false) {
     const socket = new WebSocket(url);
     this.signalSocket = socket;
     socket.onopen = () => this.sendSignal({
-      type: 'JOIN', id: this.credentials?.id, token: this.credentials?.token, role: this.role,
+      type: reconnect ? 'RECONNECT' : 'JOIN', id: this.credentials?.id,
+      token: reconnect ? this.reconnectToken : this.credentials?.token, role: this.role,
     });
     socket.onclose = () => {
-      if (!this.finished && this.data?.readyState !== 'open') this.fail('The invitation expired or the other person went offline.');
+      if (this.finished || socket !== this.signalSocket) return;
+      clearInterval(this.signalHeartbeat);
+      this.signalReady = false;
+      if (this.signalFailures >= 8 && this.data?.readyState === 'open') return;
+      if (!this.reconnectToken || this.signalFailures >= 8) {
+        this.fail('The invitation expired or the other person went offline.');
+        return;
+      }
+      this.update({ connection: this.iceDeadline ? 'reconnecting' : 'signaling' });
+      const delay = Math.min(30_000, 500 * 2 ** Math.min(this.signalFailures++, 6));
+      this.signalRetry = setTimeout(() => {
+        if (!this.finished) this.openSignal(url, true);
+      }, delay + Math.random() * 350);
     };
     socket.onmessage = ({ data }) => {
-      this.signalQueue = this.signalQueue.then(() => this.handleSignal(JSON.parse(data))).catch((error) => this.fail(reason(error)));
+      this.signalQueue = this.signalQueue.then(() => {
+        if (this.signalSocket === socket) return this.handleSignal(JSON.parse(data), reconnect);
+      }).catch((error) => this.fail(reason(error)));
     };
   }
 
@@ -248,20 +272,58 @@ export class TransferSession {
     this.signalSocket.send(JSON.stringify(value));
   }
 
-  private async handleSignal(message: Signal) {
+  private onPeerState() {
+    if (this.finished || !this.peer) return;
+    const state = this.peer.connectionState;
+    if (state === 'connected' && this.iceDeadline) {
+      clearTimeout(this.iceRetry);
+      clearTimeout(this.iceDeadline);
+      this.iceRetry = undefined;
+      this.iceDeadline = undefined;
+      this.update({ connection: this.signalReady ? undefined : 'signaling' });
+    }
+    if (state !== 'failed' && state !== 'disconnected') return;
+    if (!this.dataOpened) {
+      if (state === 'failed') this.fail('A direct connection could not be established.');
+      return;
+    }
+    if (this.iceDeadline) return;
+    this.update({ connection: 'reconnecting' });
+    this.iceDeadline = setTimeout(() => this.fail('The direct connection could not recover. Start a new transfer.'), 45_000);
+    this.iceRetry = setTimeout(() => {
+      this.signalQueue = this.signalQueue.then(() => this.restartIce()).catch((error) => this.fail(reason(error)));
+    }, 1_500);
+  }
+
+  private async restartIce() {
+    const peer = this.peer;
+    if (!peer || this.role !== 'sender' || !this.iceDeadline || !this.signalReady ||
+        peer.signalingState !== 'stable' || peer.connectionState === 'connected') return;
+    await peer.setLocalDescription(await peer.createOffer({ iceRestart: true }));
+    await gather(peer);
+    if (!this.finished) this.sendSignal({ type: 'OFFER', description: peer.localDescription });
+  }
+
+  private async handleSignal(message: Signal, reconnect: boolean) {
     const peer = this.peer;
     if (!peer || this.finished) return;
     switch (message.type) {
       case 'JOINED':
-        this.update({ phase: 'waiting' });
+        if (message.reconnectToken && tokenPattern.test(message.reconnectToken)) this.reconnectToken = message.reconnectToken;
+        this.signalFailures = 0;
+        this.signalReady = true;
+        this.update(reconnect ? { connection: this.iceDeadline ? 'reconnecting' : undefined } : { phase: 'waiting' });
+        clearInterval(this.signalHeartbeat);
         this.signalHeartbeat = setInterval(() => {
           if (this.signalSocket?.readyState === WebSocket.OPEN) this.sendSignal({ type: 'HEARTBEAT' });
         }, 20_000);
         break;
       case 'PEER_READY':
-        if (this.role === 'sender') this.update({ phase: 'approval' });
+        if (this.dataOpened) await this.restartIce();
+        else if (this.role === 'sender' && ['waiting', 'approval'].includes(this.snapshot.phase)) this.update({ phase: 'approval', connection: undefined });
         break;
       case 'APPROVE':
+        if (this.dataOpened) break;
         this.update({ phase: 'connecting' });
         this.connectionTimer = setTimeout(() => this.fail('A direct connection could not be established on these networks.'), 45_000);
         if (this.role === 'sender') {
@@ -272,6 +334,9 @@ export class TransferSession {
         break;
       case 'OFFER':
         if (this.role !== 'receiver' || !message.description) throw new Error('Invalid connection offer.');
+        if (this.trustedRemoteFingerprint && fingerprint(message.description) !== this.trustedRemoteFingerprint) {
+          throw new Error('The peer identity changed during reconnection.');
+        }
         await peer.setRemoteDescription(message.description);
         await peer.setLocalDescription(await peer.createAnswer());
         await gather(peer);
@@ -279,12 +344,16 @@ export class TransferSession {
         break;
       case 'ANSWER':
         if (this.role !== 'sender' || !message.description) throw new Error('Invalid connection answer.');
+        if (this.trustedRemoteFingerprint && fingerprint(message.description) !== this.trustedRemoteFingerprint) {
+          throw new Error('The peer identity changed during reconnection.');
+        }
         await peer.setRemoteDescription(message.description);
         break;
       case 'PEER_OFFLINE':
-        if (this.data?.readyState !== 'open') throw new Error('The other person went offline.');
+        if (!this.dataOpened) this.update({ connection: 'signaling' });
         break;
       case 'ERROR':
+        if (reconnect) break;
         throw new Error('This invitation could not be opened.');
     }
   }
@@ -315,9 +384,11 @@ export class TransferSession {
     channel.onerror = () => this.fail('The direct transfer connection failed.');
     channel.onclose = () => { if (!this.finished) this.fail('The other person closed the connection.'); };
     channel.onopen = async () => {
+      this.dataOpened = true;
       clearTimeout(this.connectionTimer);
       try {
         if (!this.peer || !this.credentials) throw new Error('No authenticated peer is available.');
+        this.trustedRemoteFingerprint = fingerprint(this.peer.remoteDescription);
         const code = await comparisonCode(this.peer, this.role, this.credentials);
         const stats = await this.peer.getStats();
         const transport = [...stats.values()].find((stat) => stat.type === 'transport' && stat.selectedCandidatePairId);
@@ -441,13 +512,13 @@ export class TransferSession {
   private async pump() {
     const file = this.files[this.fileIndex];
     const entry = this.entry;
-    if (this.finished || !file || !entry) return;
+    if (this.finished || this.snapshot.paused || !file || !entry) return;
     if (this.acknowledged === file.size && !this.pendingDigest) {
       this.pendingDigest = await this.integrity().process('digest');
       this.sendControl('FILE_END', { id: entry.id, size: file.size, digest: this.pendingDigest });
       return;
     }
-    while (!this.finished && this.sent < file.size && this.sent - this.acknowledged < CREDIT_BYTES) {
+    while (!this.finished && !this.snapshot.paused && this.sent < file.size && this.sent - this.acknowledged < CREDIT_BYTES) {
       await this.sendBatch();
     }
   }
@@ -503,6 +574,12 @@ export class TransferSession {
       return;
     }
     if (this.snapshot.phase !== 'running') throw new Error('Unexpected transfer state.');
+    if (message.type === 'PAUSE' || message.type === 'RESUME') {
+      this.pausedRemotely = message.type === 'PAUSE';
+      this.updatePause();
+      if (this.role === 'sender' && !this.snapshot.paused) await this.pump();
+      return;
+    }
     if (this.role === 'sender') await this.senderControl(message);
     else await this.receiverControl(message);
   }
@@ -561,6 +638,26 @@ export class TransferSession {
     else setTimeout(() => this.teardown(), 2_000);
   }
 
+  private updatePause() {
+    this.speedSamples = [];
+    this.update({
+      paused: this.pausedLocally || this.pausedRemotely, pausedLocally: this.pausedLocally,
+      bytesPerSecond: undefined, etaSeconds: undefined,
+    });
+  }
+
+  setPaused(paused: boolean) {
+    if (this.snapshot.phase !== 'running' || this.pausedLocally === paused) return;
+    try {
+      this.pausedLocally = paused;
+      this.updatePause();
+      this.sendControl(paused ? 'PAUSE' : 'RESUME');
+      if (!this.snapshot.paused && this.role === 'sender') {
+        this.queue = this.queue.then(() => this.pump()).catch((error) => this.fail(reason(error)));
+      }
+    } catch (error) { this.fail(reason(error)); }
+  }
+
   cancel() {
     if (this.finished) return;
     try { if (this.data?.readyState === 'open') this.sendControl('CANCEL'); } catch {}
@@ -583,6 +680,9 @@ export class TransferSession {
     this.abort.abort();
     clearInterval(this.signalHeartbeat);
     clearTimeout(this.connectionTimer);
+    clearTimeout(this.signalRetry);
+    clearTimeout(this.iceRetry);
+    clearTimeout(this.iceDeadline);
     this.hash?.close();
     this.data?.close();
     this.peer?.close();

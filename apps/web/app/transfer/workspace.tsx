@@ -49,6 +49,8 @@ export default function Workspace() {
   const current = useRef<Session | null>(null);
   const saveModule = useRef<SaveModule | null>(null);
   const objectUrls = useRef<string[]>([]);
+  const wakeLock = useRef<WakeLockSentinel | null>(null);
+  const transferIsActive = useRef(false);
   const [files, setFiles] = useState<File[]>([]);
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [downloads, setDownloads] = useState<Download[]>([]);
@@ -56,6 +58,7 @@ export default function Workspace() {
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [keepAwake, setKeepAwake] = useState(false);
   const [saveCapability, setSaveCapability] = useState({ single: false, folder: false, downloadLimit: 0 });
   const [excluded, setExcluded] = useState(() => new Set<number>());
   const active = snapshot && !['complete', 'failed', 'canceled'].includes(snapshot.phase);
@@ -65,9 +68,15 @@ export default function Workspace() {
     const urls = objectUrls.current;
     return () => {
       current.current?.dispose();
+      wakeLock.current?.release().catch(() => {});
       urls.forEach((url) => URL.revokeObjectURL(url));
     };
   }, []);
+
+  useEffect(() => {
+    transferIsActive.current = Boolean(active);
+    if (!active) wakeLock.current?.release().catch(() => {});
+  }, [active]);
 
   function addFiles(selection: FileList | File[]) {
     const list = Array.from(selection);
@@ -122,6 +131,24 @@ export default function Workspace() {
     }
   }
 
+  async function toggleWakeLock() {
+    setMessage('');
+    try {
+      if (wakeLock.current) return await wakeLock.current.release();
+      if (!navigator.wakeLock) return setMessage('This browser cannot keep the screen awake for a transfer.');
+      const sentinel = await navigator.wakeLock.request('screen');
+      if (!transferIsActive.current) return await sentinel.release();
+      wakeLock.current = sentinel;
+      setKeepAwake(true);
+      sentinel.addEventListener('release', () => {
+        if (wakeLock.current === sentinel) {
+          wakeLock.current = null;
+          setKeepAwake(false);
+        }
+      }, { once: true });
+    } catch { setMessage('The browser could not keep the screen awake. Keep this tab open.'); }
+  }
+
   function reset() {
     current.current?.dispose();
     current.current = null;
@@ -172,10 +199,13 @@ export default function Workspace() {
     </>)}
     {snapshot && <>
       <div className="workspace-title">
-        <h1>{initialPhase[snapshot.phase]}</h1>
+        <h1>{snapshot.phase === 'running' && snapshot.paused ? 'Transfer paused' : initialPhase[snapshot.phase]}</h1>
         {snapshot.path === 'direct' && <span className="path-tag">Direct connection</span>}
       </div>
       {snapshot.message && <p role="alert">{snapshot.message}</p>}
+      {active && snapshot.connection && <p role="status">
+        {snapshot.connection === 'reconnecting' ? 'Trying to restore the direct connection.' : 'Reconnecting to the invitation service.'}
+      </p>}
       {canShare && snapshot.invite && <ShareTools invite={snapshot.invite} expiresAt={snapshot.expiresAt} />}
       {phase === 'approval' && <button type="button" className="button" onClick={() => current.current?.approve()}>Approve recipient</button>}
       {phase === 'compare' && <>
@@ -225,6 +255,15 @@ export default function Workspace() {
         {downloads.length > 0 && <ul className="file-list" aria-label="Verified downloads">{downloads.map((file) =>
           <li key={file.id}><span className="file-name">{file.name}</span><a href={file.url} download={file.name}>Download</a></li>)}</ul>}
       </>}
+      {phase === 'running' && <div className="workspace-actions">
+        <button type="button" className="button secondary" disabled={snapshot.paused && !snapshot.pausedLocally}
+          onClick={() => current.current?.setPaused(!snapshot.pausedLocally)}>
+          {snapshot.pausedLocally ? 'Resume transfer' : 'Pause transfer'}
+        </button>
+        <button type="button" className="button secondary" aria-pressed={keepAwake} onClick={toggleWakeLock}>
+          Keep screen awake
+        </button>
+      </div>}
       {active && <button type="button" className="text-button cancel" onClick={() => current.current?.cancel()}>Cancel transfer</button>}
       {!active && <button type="button" className="button secondary" onClick={reset}>Start over</button>}
     </>}
