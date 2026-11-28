@@ -4,9 +4,22 @@ import { test } from 'node:test';
 import { WebSocket } from 'ws';
 import { buildSignaling } from './server.mjs';
 import { roomStore } from './rooms.mjs';
+import { networkConfig } from './network-config.mjs';
 
 const origin = 'https://senduncut.example';
 const queues = new WeakMap();
+
+test('production signaling requires explicit HTTPS origins and STUN', () => {
+  assert.throws(() => networkConfig({ NODE_ENV: 'production' }), /HTTPS ALLOWED_ORIGINS/);
+  assert.throws(() => networkConfig({ NODE_ENV: 'production', ALLOWED_ORIGINS: 'http://site.example', STUN_URLS: 'stun:stun.example:3478' }),
+    /browser origins/);
+  const configured = networkConfig({
+    NODE_ENV: 'production', ALLOWED_ORIGINS: 'https://site.example/', STUN_URLS: 'stuns:stun.example:5349', TRUST_PROXY_HOPS: '1',
+  });
+  assert.deepEqual(configured.origins, ['https://site.example']);
+  assert.equal(configured.trustProxy, 1);
+  assert.throws(() => buildSignaling({ ...configured, stunUrls: ['turn:turn.example:3478'] }), /direct-only/);
+});
 
 async function receive(socket) {
   const { value: [bytes] } = await queues.get(socket).next();

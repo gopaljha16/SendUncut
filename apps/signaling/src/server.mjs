@@ -3,6 +3,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { pathToFileURL } from 'node:url';
 import { idPattern, roomStore } from './rooms.mjs';
 import { mountStatic } from './static.mjs';
+import { networkConfig } from './network-config.mjs';
 
 const MAX_MESSAGE = 48 * 1024;
 const OPEN = WebSocket.OPEN;
@@ -15,11 +16,11 @@ const emit = (socket, body) => {
   socket.send(JSON.stringify(body));
 };
 
-export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir } = {}) {
+export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir, https } = {}) {
   if (!origins?.length) throw new Error('Configure at least one allowed browser origin.');
   if (stunUrls.some((url) => !/^stuns?:[^/\s]+$/.test(url))) throw new Error('Expected direct-only STUN URLs.');
   const allowed = new Set(origins.map((origin) => new URL(origin).origin));
-  const app = Fastify({ logger: false, bodyLimit: 1024, trustProxy });
+  const app = Fastify({ logger: false, bodyLimit: 1024, trustProxy, ...(https && { https }) });
   const rooms = roomStore(limits);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE, perMessageDeflate: false });
   const creationLimits = new Map();
@@ -51,7 +52,10 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
     .code(204).send());
   app.get('/healthz', async () => ({ ok: true }));
   app.get('/readyz', async () => ({ ready: true }));
-  app.post('/v1/ice', async () => ({ iceServers: stunUrls.map((urls) => ({ urls })) }));
+  app.post('/v1/ice', async (request, reply) => {
+    if (request.body != null) return reply.code(400).send({ error: 'ICE configuration takes an empty request.' });
+    return { iceServers: stunUrls.map((urls) => ({ urls })) };
+  });
   app.post('/v1/sessions', async (request, reply) => {
     if (request.body != null) return reply.code(400).send({ error: 'Session creation takes an empty request.' });
     if (!creationLimits.has(request.ip) && creationLimits.size >= 2_000) {
@@ -156,16 +160,9 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const {
-    ALLOWED_ORIGINS = 'http://localhost:3000,http://127.0.0.1:3000', PORT = '8787',
-    HOST = '127.0.0.1', STUN_URLS = '', STATIC_DIR,
-  } = process.env;
-  const app = buildSignaling({
-    origins: ALLOWED_ORIGINS.split(',').map((entry) => entry.trim()).filter(Boolean),
-    stunUrls: STUN_URLS.split(',').map((entry) => entry.trim()).filter(Boolean),
-    staticDir: STATIC_DIR,
-  });
-  await app.listen({ host: HOST, port: Number(PORT) });
-  console.log('SendUncut signaling listening on port ' + PORT);
+  const { host, port, ...options } = networkConfig(process.env);
+  const app = buildSignaling({ ...options, staticDir: process.env.STATIC_DIR });
+  await app.listen({ host, port });
+  console.log('SendUncut signaling listening on port ' + port);
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.close().catch(() => { process.exitCode = 1; }));
 }
