@@ -71,6 +71,7 @@ export const topics = {
       'The service processes IP addresses and temporary session information to connect peers and limit abuse. A direct connection can expose network addresses to the other peer.',
       'File names and integrity digests travel over the established connection. Invitation material in the URL fragment is processed by the browser.',
       'The receiving browser writes the files to the location selected by the recipient. Closing the session clears the current transfer from the page.',
+      'If you save a local summary, this browser retains the date, file count and byte count until you clear the history.',
     ],
   },
   terms: {

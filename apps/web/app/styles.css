@@ -85,6 +85,9 @@ button, input { font: inherit; }
 .transfer-statistics { display: flex; flex-wrap: wrap; gap: .3rem 1rem; margin: .55rem 0 1rem; color: var(--muted); font-size: .875rem; }
 .workspace-actions { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
 .invite-qr { display: block; max-width: 100%; height: auto; margin: 1rem 0; border-radius: .6rem; }
+.drop-target label:not(:first-child) { margin-top: .85rem; }
+.transfer-history { margin-top: 1rem; }
+.transfer-history details { margin-top: .7rem; }
 @media (max-width: 720px) {
   .hero { grid-template-columns: 1fr; padding: 3rem 0; gap: 2rem; }
   .route-graphic { min-height: 13rem; }

@@ -28,24 +28,27 @@ export async function chooseDestination(entries: Entry[], useDownload: boolean, 
       };
     };
   }
-  if (entries.length === 1 && picker.showSaveFilePicker) {
+  const useDirectory = entries.length > 1 || entries.some((entry) => entry.folders?.length);
+  if (!useDirectory && picker.showSaveFilePicker) {
     const handle = await picker.showSaveFilePicker({ suggestedName: entries[0].name });
     return async () => handle.createWritable();
   }
-  if (entries.length > 1 && picker.showDirectoryPicker) {
+  if (useDirectory && picker.showDirectoryPicker) {
     const directory = await picker.showDirectoryPicker({ mode: 'readwrite' });
     return async (entry) => {
+      let parent = directory;
+      for (const folder of entry.folders ?? []) parent = await parent.getDirectoryHandle(folder, { create: true });
       const extensionIndex = entry.name.lastIndexOf('.');
       const extension = extensionIndex > 0 ? entry.name.slice(extensionIndex) : '';
       const stem = extension ? entry.name.slice(0, extensionIndex) : entry.name;
       for (let suffix = 0; suffix < 1_000; suffix++) {
         const name = suffix ? stem + ' (' + suffix + ')' + extension : entry.name;
         try {
-          await directory.getFileHandle(name);
+          await parent.getFileHandle(name);
         } catch (error) {
           if (error instanceof DOMException && error.name === 'TypeMismatchError') continue;
           if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error;
-          return (await directory.getFileHandle(name, { create: true })).createWritable();
+          return (await parent.getFileHandle(name, { create: true })).createWritable();
         }
       }
       throw new Error('Could not find an unused name in the destination folder.');

@@ -7,7 +7,10 @@ import { test } from 'node:test';
 import { chromium } from 'playwright';
 
 const output = resolve('apps/web/out');
-const types = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.txt': 'text/plain' };
+const types = {
+  '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.txt': 'text/plain',
+  '.webmanifest': 'application/manifest+json', '.png': 'image/png',
+};
 
 test('the static export supports keyboard navigation and keeps private routes out of search', { timeout: 60_000 }, async (t) => {
   const server = createServer(async (request, response) => {
@@ -47,4 +50,10 @@ test('the static export supports keyboard navigation and keeps private routes ou
   await page.goto('http://127.0.0.1:' + server.address().port + '/tools/transfer-time-calculator/');
   await page.getByLabel('Total file size (GB)').fill('2');
   await page.waitForFunction(() => document.querySelector('output')?.textContent === '5.33 minutes');
+  const manifest = await page.request.get('http://127.0.0.1:' + server.address().port + '/manifest.webmanifest');
+  assert.equal((await manifest.json()).display, 'standalone');
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+  await page.context().setOffline(true);
+  await page.goto('http://127.0.0.1:' + server.address().port + '/');
+  await page.getByRole('heading', { name: 'You’re offline' }).waitFor();
 });

@@ -17,3 +17,10 @@ test('manifest validates IDs, safe sizes and file names', () => {
   assert.throws(() => readManifest([{ id: 0, name: 'file', size: Infinity }]), /details/);
   assert.throws(() => readControl('{"v":2,"type":"ACK"}'), /Unsupported/);
 });
+
+test('folder names are bounded and cannot escape the selected directory', () => {
+  assert.deepEqual(readManifest([{ id: 0, name: 'shot.mov', size: 3, folders: ['Rushes', '../outside'] }]), [
+    { id: 0, name: 'shot.mov', size: 3, folders: ['Rushes', '_outside'] },
+  ]);
+  assert.throws(() => readManifest([{ id: 0, name: 'shot.mov', size: 3, folders: Array(13).fill('nested') }]), /folder path/);
+});

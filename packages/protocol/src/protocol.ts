@@ -8,7 +8,7 @@ export const MAX_FILES = 100;
 export const FALLBACK_BYTES = 128 * 1024 * 1024;
 export const sha256Pattern = /^[0-9a-f]{64}$/;
 
-export type Entry = { id: number; name: string; size: number };
+export type Entry = { id: number; name: string; size: number; folders?: string[] };
 export type Control = { v: number; type: string } & Record<string, unknown>;
 const utf8 = new TextEncoder();
 
@@ -37,7 +37,13 @@ export function readManifest(value: unknown): Entry[] {
     }
     total += entry.size;
     if (!Number.isSafeInteger(total)) throw new Error('The files are too large for this protocol.');
-    return { id, name: safeName(entry.name), size: entry.size };
+    const rawFolders = 'folders' in entry ? entry.folders : undefined;
+    if (rawFolders !== undefined && (!Array.isArray(rawFolders) || rawFolders.length > 12 ||
+        rawFolders.some((part) => typeof part !== 'string' || !part.length || part.length > 512))) {
+      throw new Error('A folder path exceeds the supported limits.');
+    }
+    const folders = Array.isArray(rawFolders) ? rawFolders.map(safeName) : [];
+    return { id, name: safeName(entry.name), size: entry.size, ...(folders.length ? { folders } : {}) };
   });
 }
 

@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Snapshot, TransferSession as Session } from '@senduncut/transfer-engine';
 import ShareTools from './share-tools';
+import LocalHistory from './local-history';
 
 type Download = { id: number; name: string; url: string };
 type SaveModule = typeof import('@senduncut/transfer-engine/save');
@@ -163,7 +164,8 @@ export default function Workspace() {
 
   const total = files.reduce((sum, file) => sum + file.size, 0);
   const selected = snapshot?.entries.filter(({ id }) => !excluded.has(id)) ?? [];
-  const diskSave = selected.length === 1 ? saveCapability.single : saveCapability.folder;
+  const directorySave = selected.length > 1 || selected.some((entry) => entry.folders?.length);
+  const diskSave = directorySave ? saveCapability.folder : saveCapability.single;
   const selectedSize = selected.reduce((sum, file) => sum + file.size, 0);
   const fileTotal = snapshot?.entries.length ?? 0;
   const phase = snapshot?.phase;
@@ -183,12 +185,15 @@ export default function Workspace() {
         <label htmlFor="source-files">Choose files</label>
         <input id="source-files" type="file" multiple disabled={busy}
           onChange={(event) => { if (event.target.files) addFiles(event.target.files); event.target.value = ''; }} />
+        <label htmlFor="source-folder">Choose folder</label>
+        <input id="source-folder" type="file" multiple disabled={busy} ref={(input) => input?.setAttribute('webkitdirectory', '')}
+          onChange={(event) => { if (event.target.files) addFiles(event.target.files); event.target.value = ''; }} />
         <p>Or drag files here.</p>
       </div>
       {files.length > 0 && <>
         <ul className="file-list" aria-label="Selected files">
           {files.map((file, index) => <li key={file.name + '-' + index}>
-            <span className="file-name">{file.name}</span><span>{formatBytes(file.size)}</span>
+            <span className="file-name">{file.webkitRelativePath || file.name}</span><span>{formatBytes(file.size)}</span>
             <button type="button" className="text-button" aria-label={'Remove ' + file.name} disabled={busy}
               onClick={() => setFiles(files.filter((_, position) => position !== index))}>Remove</button>
           </li>)}
@@ -217,22 +222,25 @@ export default function Workspace() {
       </>}
       {fileTotal > 0 && ['select-save', 'running', 'complete'].includes(phase ?? '') &&
         <ul className="file-list" aria-label="Transfer files">
-          {snapshot.entries.map((entry, index) => <li key={entry.id}>
-            {phase === 'select-save' && fileTotal > 1 && <input type="checkbox" aria-label={'Save ' + entry.name}
+          {snapshot.entries.map((entry, index) => {
+            const name = [...(entry.folders ?? []), entry.name].join('/');
+            return <li key={entry.id}>
+            {phase === 'select-save' && fileTotal > 1 && <input type="checkbox" aria-label={'Save ' + name}
               checked={!excluded.has(entry.id)} onChange={(event) => {
                 const next = new Set(excluded);
                 if (event.target.checked) next.delete(entry.id);
                 else next.add(entry.id);
                 setExcluded(next);
               }} />}
-            <span className="file-name">{entry.name}</span><span>{formatBytes(entry.size)}</span>
+            <span className="file-name">{name}</span><span>{formatBytes(entry.size)}</span>
             {index < snapshot.completed && <span className="verified">Verified</span>}
-          </li>)}
+          </li>;
+          })}
         </ul>}
       {phase === 'select-save' && <>
         {!selected.length ? <p>Select at least one file to continue.</p>
           : diskSave ? <button type="button" className="button" disabled={busy}
-            onClick={() => chooseSave(false)}>{selected.length === 1 ? 'Choose save location' : 'Choose destination folder'}</button>
+            onClick={() => chooseSave(false)}>{directorySave ? 'Choose destination folder' : 'Choose save location'}</button>
           : selectedSize <= saveCapability.downloadLimit ? <button type="button" className="button" disabled={busy}
             onClick={() => chooseSave(true)}>Prepare downloads</button>
             : <p>This browser cannot save a transfer this large. Open the invitation in desktop Chrome or Edge.</p>}
@@ -267,6 +275,8 @@ export default function Workspace() {
       {active && <button type="button" className="text-button cancel" onClick={() => current.current?.cancel()}>Cancel transfer</button>}
       {!active && <button type="button" className="button secondary" onClick={reset}>Start over</button>}
     </>}
+    {(!snapshot || phase === 'complete') && <LocalHistory
+      key={phase ?? 'idle'} result={phase === 'complete' ? { bytes: snapshot!.bytes, count: snapshot!.completed } : undefined} />}
     {message && <p role="status">{message}</p>}
   </div>;
 }

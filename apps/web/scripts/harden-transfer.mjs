@@ -17,7 +17,7 @@ export function addPolicy(html, origin) {
   }
   const policy = [
     "default-src 'none'", "base-uri 'none'", "object-src 'none'", "form-action 'none'",
-    "style-src 'self'", "worker-src 'self'", "font-src 'self'", "img-src 'self' blob: data:",
+    "style-src 'self'", "worker-src 'self'", "manifest-src 'self'", "font-src 'self'", "img-src 'self' blob: data:",
     ["script-src 'self'", ...hashes].join(' '),
     ["connect-src 'self'", origin, origin.replace(/^https:/, 'wss:')].join(' '),
   ].join('; ');

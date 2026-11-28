@@ -205,7 +205,9 @@ export class TransferSession {
       }
       if (this.role === 'sender' && Array.isArray(filesOrInvite)) {
         this.files = filesOrInvite;
-        const entries = readManifest(this.files.map((file, id) => ({ id, name: file.name, size: file.size })));
+        const entries = readManifest(this.files.map((file, id) => ({
+          id, name: file.name, size: file.size, folders: file.webkitRelativePath?.split('/').slice(0, -1),
+        })));
         const created = await this.request('/v1/sessions');
         const proof = toHex(crypto.getRandomValues(new Uint8Array(32)));
         if (!idPattern.test(created.id) || !tokenPattern.test(created.senderToken) || !tokenPattern.test(created.inviteToken)) {

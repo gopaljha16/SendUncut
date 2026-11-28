@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import './styles.css';
 import { siteOrigin } from './public-topics';
+import Installable from './installable';
 
 const origin = siteOrigin();
 export const metadata: Metadata = {
@@ -10,5 +11,5 @@ export const metadata: Metadata = {
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
-  return <html lang="en"><body>{children}</body></html>;
+  return <html lang="en"><body>{children}<Installable /></body></html>;
 }
