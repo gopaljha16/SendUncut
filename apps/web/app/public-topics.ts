@@ -62,6 +62,8 @@ export const topics = {
       'If the invitation expires, ask the sender to create a fresh one. Once used, the invitation cannot be redeemed by another browser.',
       'Use desktop Chrome or Edge for files that need to be saved directly to disk. A browser download is available for smaller transfers when direct saving is unavailable.',
       'If verification fails, create a new transfer and keep the original file available throughout.',
+      'For a single file, choose Save with checkpoints to keep partial progress on disk. After a refresh, reconnect with a new invitation, verify the code again and select the same partial file.',
+      'The desktop Chromium automated test transferred a 1 GB file between two local browser sessions and checked the saved bytes. Larger sizes and independent networks still need validation.',
     ],
   },
   privacy: {
@@ -72,6 +74,7 @@ export const topics = {
       'File names and integrity digests travel over the established connection. Invitation material in the URL fragment is processed by the browser.',
       'The receiving browser writes the files to the location selected by the recipient. Closing the session clears the current transfer from the page.',
       'If you save a local summary, this browser retains the date, file count and byte count until you clear the history.',
+      'The signaling service logs aggregate counts of invitations, approvals, denied joins and reported outcomes. These counts contain no addresses, file details or invitation identifiers.',
     ],
   },
   terms: {

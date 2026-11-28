@@ -14,7 +14,8 @@ test('single-file checkpoints survive reload and reject a different source', { t
   const port = reservation.address().port;
   await new Promise((done) => reservation.close(done));
   const origin = 'http://127.0.0.1:' + port;
-  const app = buildSignaling({ origins: [origin], staticDir: resolve('apps/web/out') });
+  const createApp = () => buildSignaling({ origins: [origin], staticDir: resolve('apps/web/out') });
+  let app = createApp();
   t.after(() => app.close());
   await app.listen({ host: '127.0.0.1', port });
   const browser = await chromium.launch();
@@ -80,6 +81,17 @@ test('single-file checkpoints survive reload and reject a different source', { t
   await receiver.reload();
   await pair(original);
   await save();
+  await receiver.getByRole('button', { name: 'Cancel transfer' }).click();
+  await Promise.all([sender, receiver].map((page) => page.getByRole('heading', { name: 'Transfer canceled' }).waitFor()));
+  await receiver.reload();
+  await pair(original);
+  await save();
+  await receiver.getByRole('button', { name: 'Pause transfer' }).click();
+  await sender.getByRole('heading', { name: 'Transfer paused' }).waitFor();
+  await app.close();
+  app = createApp();
+  await app.listen({ host: '127.0.0.1', port });
+  await receiver.getByRole('button', { name: 'Resume transfer' }).click();
   await Promise.all([sender, receiver].map((page) => page.getByRole('heading', { name: 'Transfer verified' }).waitFor()));
   assert.deepEqual(await saved(), { size: original.length, hash: createHash('sha256').update(original).digest('hex') });
 });

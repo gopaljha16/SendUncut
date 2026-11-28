@@ -16,7 +16,7 @@ const emit = (socket, body) => {
   socket.send(JSON.stringify(body));
 };
 
-export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir, https } = {}) {
+export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir, https, reportCounts } = {}) {
   if (!origins?.length) throw new Error('Configure at least one allowed browser origin.');
   if (stunUrls.some((url) => !/^stuns?:[^/\s]+$/.test(url))) throw new Error('Expected direct-only STUN URLs.');
   const allowed = new Set(origins.map((origin) => new URL(origin).origin));
@@ -24,7 +24,14 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
   const rooms = roomStore(limits);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE, perMessageDeflate: false });
   const creationLimits = new Map();
+  const counts = { created: 0, approved: 0, complete: 0, failed: 0, canceled: 0, deniedJoins: 0 };
+  const report = () => {
+    if (!reportCounts || !Object.values(counts).some(Boolean)) return;
+    reportCounts({ ...counts });
+    for (const key of Object.keys(counts)) counts[key] = 0;
+  };
   const clocks = setInterval(() => {
+    report();
     rooms.sweep();
     for (const [ip, entry] of creationLimits) if (entry.until <= Date.now()) creationLimits.delete(ip);
     for (const socket of sockets.clients) {
@@ -69,6 +76,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
     }
     if (++usage.count > 12) return reply.code(429).send({ error: 'Please wait before creating another session.' });
     const room = rooms.create();
+    if (room) counts.created++;
     return room ? reply.code(201).send(room) : reply.code(503).send({ error: 'All session slots are in use.' });
   });
   if (staticDir) mountStatic(app, staticDir);
@@ -91,6 +99,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
     let received = 0;
     let nextWindow = Date.now() + 10_000;
     const reject = () => {
+      if (!room) counts.deniedJoins++;
       emit(socket, { type: 'ERROR', message: 'Signaling request denied.' });
       socket.close(1008, 'Request denied');
     };
@@ -134,9 +143,13 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
       rooms.touch(room);
       const peer = room[opposite(role)].socket;
       if (message.type === 'HEARTBEAT') return emit(socket, { type: 'HEARTBEAT' });
-      if (message.type === 'LEAVE') return rooms.remove(room);
+      if (message.type === 'LEAVE') {
+        if (['complete', 'failed', 'canceled'].includes(message.outcome)) counts[message.outcome]++;
+        return rooms.remove(room);
+      }
       if (message.type === 'APPROVE' && role === 'sender' && !room.approved && peer?.readyState === OPEN) {
         room.approved = true;
+        counts.approved++;
         emit(peer, { type: 'APPROVE' });
         return emit(socket, { type: 'APPROVE' });
       }
@@ -153,6 +166,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
   });
   app.addHook('preClose', async () => {
     clearInterval(clocks);
+    report();
     for (const socket of sockets.clients) socket.terminate();
     sockets.close();
   });
@@ -161,7 +175,9 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { host, port, ...options } = networkConfig(process.env);
-  const app = buildSignaling({ ...options, staticDir: process.env.STATIC_DIR });
+  const app = buildSignaling({ ...options, staticDir: process.env.STATIC_DIR,
+    reportCounts: (counts) => console.log(JSON.stringify({ event: 'transfer_counts', ...counts })),
+  });
   await app.listen({ host, port });
   console.log('SendUncut signaling listening on port ' + port);
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.close().catch(() => { process.exitCode = 1; }));

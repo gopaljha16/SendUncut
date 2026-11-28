@@ -727,7 +727,7 @@ export class TransferSession {
     this.data?.close();
     this.peer?.close();
     if (this.signalSocket?.readyState === WebSocket.OPEN) {
-      this.signalSocket.send(JSON.stringify({ type: 'LEAVE' }));
+      this.signalSocket.send(JSON.stringify({ type: 'LEAVE', outcome: this.snapshot.phase }));
     }
     this.signalSocket?.close();
     this.writer?.abort().catch(() => {});

@@ -59,7 +59,8 @@ test('a waiting sender cannot extend an unused invitation past its original expi
 });
 
 test('signaling checks origins, one-time roles, approval and negotiation order', { timeout: 15_000 }, async (t) => {
-  const app = buildSignaling({ origins: [origin] });
+  const reports = [];
+  const app = buildSignaling({ origins: [origin], reportCounts: (counts) => reports.push(counts) });
   t.after(() => app.close());
   const address = await app.listen({ host: '127.0.0.1', port: 0 });
   const request = (extra = {}) => app.inject({ method: 'POST', url: '/v1/sessions', ...extra });
@@ -118,4 +119,9 @@ test('signaling checks origins, one-time roles, approval and negotiation order',
   // A reconnected, approved receiver receives an approval event before the rejection.
   const queued = await wrongOrder;
   assert.equal(queued.type === 'APPROVE' ? (await receive(reconnect)).type : queued.type, 'ERROR');
+  const closed = once(sender, 'close');
+  send(sender, { type: 'LEAVE', outcome: 'failed' });
+  await closed;
+  await app.close();
+  assert.deepEqual(reports, [{ created: 1, approved: 1, complete: 0, failed: 1, canceled: 0, deniedJoins: 2 }]);
 });
