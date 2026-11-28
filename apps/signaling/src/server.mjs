@@ -1,0 +1,165 @@
+import Fastify from 'fastify';
+import { WebSocket, WebSocketServer } from 'ws';
+import { pathToFileURL } from 'node:url';
+import { idPattern, roomStore } from './rooms.mjs';
+
+const MAX_MESSAGE = 48 * 1024;
+const OPEN = WebSocket.OPEN;
+const roles = new Set(['sender', 'receiver']);
+const opposite = (role) => role === 'sender' ? 'receiver' : 'sender';
+const isObject = (value) => value && typeof value === 'object' && !Array.isArray(value);
+const emit = (socket, body) => {
+  if (socket?.readyState !== OPEN) return;
+  if (socket.bufferedAmount > MAX_MESSAGE * 4) return socket.close(1008, 'Slow signaling connection');
+  socket.send(JSON.stringify(body));
+};
+
+export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [] } = {}) {
+  if (!origins?.length) throw new Error('Configure at least one allowed browser origin.');
+  if (stunUrls.some((url) => !/^stuns?:[^/\s]+$/.test(url))) throw new Error('Expected direct-only STUN URLs.');
+  const allowed = new Set(origins.map((origin) => new URL(origin).origin));
+  const app = Fastify({ logger: false, bodyLimit: 1024, trustProxy });
+  const rooms = roomStore(limits);
+  const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE, perMessageDeflate: false });
+  const creationLimits = new Map();
+  const clocks = setInterval(() => {
+    rooms.sweep();
+    for (const [ip, entry] of creationLimits) if (entry.until <= Date.now()) creationLimits.delete(ip);
+    for (const socket of sockets.clients) {
+      if (!socket.isAlive) socket.terminate();
+      else if (socket.readyState === OPEN) {
+        socket.isAlive = false;
+        socket.ping();
+      }
+    }
+  }, 30_000);
+  clocks.unref();
+
+  app.addHook('onRequest', async (request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Referrer-Policy', 'no-referrer');
+    if (!request.url.startsWith('/v1/')) return;
+    const origin = request.headers.origin;
+    if (typeof origin !== 'string' || !allowed.has(origin)) return reply.code(403).send({ error: 'Origin denied.' });
+    reply.header('Access-Control-Allow-Origin', origin).header('Vary', 'Origin');
+  });
+  app.options('/v1/*', async (_, reply) => reply
+    .header('Access-Control-Allow-Methods', 'GET, POST')
+    .header('Access-Control-Allow-Headers', 'Content-Type')
+    .code(204).send());
+  app.get('/healthz', async () => ({ ok: true }));
+  app.get('/readyz', async () => ({ ready: true }));
+  app.post('/v1/ice', async () => ({ iceServers: stunUrls.map((urls) => ({ urls })) }));
+  app.post('/v1/sessions', async (request, reply) => {
+    if (request.body != null) return reply.code(400).send({ error: 'Session creation takes an empty request.' });
+    if (!creationLimits.has(request.ip) && creationLimits.size >= 2_000) {
+      return reply.code(429).send({ error: 'Too many session requests.' });
+    }
+    const now = Date.now();
+    let usage = creationLimits.get(request.ip);
+    if (!usage || usage.until <= now) {
+      usage = { count: 0, until: now + 60_000 };
+      creationLimits.set(request.ip, usage);
+    }
+    if (++usage.count > 12) return reply.code(429).send({ error: 'Please wait before creating another session.' });
+    const room = rooms.create();
+    return room ? reply.code(201).send(room) : reply.code(503).send({ error: 'All session slots are in use.' });
+  });
+
+  app.server.on('upgrade', (request, socket, head) => {
+    if (request.url !== '/v1/signal' || !allowed.has(request.headers.origin)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    if (sockets.clients.size >= 1_200) return socket.destroy();
+    sockets.handleUpgrade(request, socket, head, (ws) => sockets.emit('connection', ws));
+  });
+  sockets.on('connection', (socket) => {
+    socket.isAlive = true;
+    socket.on('pong', () => { socket.isAlive = true; });
+    socket.on('error', () => socket.terminate());
+    const deadline = setTimeout(() => socket.close(1008, 'Join timeout'), 8_000);
+    let role;
+    let room;
+    let received = 0;
+    let nextWindow = Date.now() + 10_000;
+    const reject = () => {
+      emit(socket, { type: 'ERROR', message: 'Signaling request denied.' });
+      socket.close(1008, 'Request denied');
+    };
+    socket.on('close', () => {
+      clearTimeout(deadline);
+      if (!room || room[role].socket !== socket) return;
+      room[role].socket = undefined;
+      emit(room[opposite(role)].socket, { type: 'PEER_OFFLINE' });
+    });
+    socket.on('message', (data, binary) => {
+      if (socket.readyState !== OPEN) return;
+      if (Date.now() >= nextWindow) {
+        received = 0;
+        nextWindow = Date.now() + 10_000;
+      }
+      if (binary || ++received > 120) return reject();
+      let message;
+      try { message = JSON.parse(data.toString()); } catch { return reject(); }
+      if (!isObject(message)) return reject();
+      if (!room) {
+        const reconnect = message.type === 'RECONNECT';
+        if ((!reconnect && message.type !== 'JOIN') || !roles.has(message.role) ||
+            typeof message.id !== 'string' || !idPattern.test(message.id)) return reject();
+        const target = rooms.get(message.id);
+        if (!target) return reject();
+        const join = rooms.join(target, message.role, message.token, reconnect);
+        if (!join) return reject();
+        room = target;
+        role = message.role;
+        join.peer.socket = socket;
+        clearTimeout(deadline);
+        rooms.touch(room);
+        emit(socket, { type: 'JOINED', role, reconnectToken: join.issued, approved: room.approved });
+        if (room.sender.socket && room.receiver.socket) {
+          emit(room.sender.socket, { type: 'PEER_READY' });
+          if (room.approved) emit(room.receiver.socket, { type: 'APPROVE' });
+        }
+        return;
+      }
+      if (rooms.get(room.id) !== room) return reject();
+      rooms.touch(room);
+      const peer = room[opposite(role)].socket;
+      if (message.type === 'HEARTBEAT') return emit(socket, { type: 'HEARTBEAT' });
+      if (message.type === 'LEAVE') return rooms.remove(room);
+      if (message.type === 'APPROVE' && role === 'sender' && !room.approved && peer?.readyState === OPEN) {
+        room.approved = true;
+        emit(peer, { type: 'APPROVE' });
+        return emit(socket, { type: 'APPROVE' });
+      }
+      if (!room.approved || peer?.readyState !== OPEN) return reject();
+      const expected = role === 'sender' ? 'offer' : 'answer';
+      if (message.type === expected.toUpperCase() && room.negotiation === expected &&
+          isObject(message.description) && message.description.type === expected &&
+          typeof message.description.sdp === 'string' && message.description.sdp.length <= 32_000) {
+        room.negotiation = expected === 'offer' ? 'answer' : 'offer';
+        return emit(peer, { type: message.type, description: { type: expected, sdp: message.description.sdp } });
+      }
+      return reject();
+    });
+  });
+  app.addHook('preClose', async () => {
+    clearInterval(clocks);
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+  });
+  return app;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { ALLOWED_ORIGINS = 'http://localhost:3000', PORT = '8787', HOST = '127.0.0.1', STUN_URLS = '' } = process.env;
+  const app = buildSignaling({
+    origins: ALLOWED_ORIGINS.split(',').map((entry) => entry.trim()).filter(Boolean),
+    stunUrls: STUN_URLS.split(',').map((entry) => entry.trim()).filter(Boolean),
+  });
+  await app.listen({ host: HOST, port: Number(PORT) });
+  console.log('SendUncut signaling listening on port ' + PORT);
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.close().catch(() => { process.exitCode = 1; }));
+}

@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import { on, once } from 'node:events';
+import { test } from 'node:test';
+import { WebSocket } from 'ws';
+import { buildSignaling } from './server.mjs';
+import { roomStore } from './rooms.mjs';
+
+const origin = 'https://senduncut.example';
+const queues = new WeakMap();
+
+async function receive(socket) {
+  const { value: [bytes] } = await queues.get(socket).next();
+  return JSON.parse(bytes.toString());
+}
+
+function send(socket, frame) {
+  socket.send(JSON.stringify(frame));
+}
+
+test('room leases enforce idle time and absolute expiry', () => {
+  let now = 0;
+  const store = roomStore({ now: () => now, idleMs: 10, maxAgeMs: 18, maxRooms: 1 });
+  const { id } = store.create();
+  assert.equal(store.create(), undefined);
+  now = 9;
+  store.touch(store.get(id));
+  now = 17;
+  assert.ok(store.get(id));
+  now = 18;
+  assert.equal(store.get(id), undefined);
+  assert.ok(store.create());
+});
+
+test('signaling checks origins, one-time roles, approval and negotiation order', { timeout: 15_000 }, async (t) => {
+  const app = buildSignaling({ origins: [origin] });
+  t.after(() => app.close());
+  const address = await app.listen({ host: '127.0.0.1', port: 0 });
+  const request = (extra = {}) => app.inject({ method: 'POST', url: '/v1/sessions', ...extra });
+  assert.equal((await request()).statusCode, 403);
+  assert.equal((await request({ headers: { origin }, payload: { unexpected: true } })).statusCode, 400);
+  const response = await request({ headers: { origin } });
+  assert.equal(response.statusCode, 201);
+  assert.equal(response.headers['cache-control'], 'no-store');
+  const { id, senderToken, inviteToken } = response.json();
+  assert.notEqual(senderToken, inviteToken);
+
+  const connect = async (browserOrigin = origin) => {
+    const socket = new WebSocket(address.replace('http:', 'ws:') + '/v1/signal', { origin: browserOrigin });
+    await once(socket, 'open');
+    queues.set(socket, on(socket, 'message', { close: ['close'] }));
+    return socket;
+  };
+  const join = (socket, role, token, type = 'JOIN') => {
+    const received = receive(socket);
+    send(socket, { type, id, role, token });
+    return received;
+  };
+  await assert.rejects(connect('https://other.example'), /403/);
+  const denied = await connect();
+  assert.equal((await join(denied, 'sender', inviteToken)).type, 'ERROR');
+
+  const sender = await connect();
+  const senderJoin = await join(sender, 'sender', senderToken);
+  assert.equal(senderJoin.type, 'JOINED');
+  assert.notEqual(senderJoin.reconnectToken, senderToken);
+  const receiver = await connect();
+  const peerReady = receive(sender);
+  const receiverJoin = await join(receiver, 'receiver', inviteToken);
+  assert.equal(receiverJoin.type, 'JOINED');
+  assert.equal((await peerReady).type, 'PEER_READY');
+
+  const duplicate = await connect();
+  assert.equal((await join(duplicate, 'receiver', inviteToken)).type, 'ERROR');
+  const approvals = Promise.all([receive(sender), receive(receiver)]);
+  send(sender, { type: 'APPROVE' });
+  assert.deepEqual((await approvals).map(({ type }) => type), ['APPROVE', 'APPROVE']);
+  const offer = receive(receiver);
+  send(sender, { type: 'OFFER', description: { type: 'offer', sdp: 'example offer' }, ignored: true });
+  assert.deepEqual(await offer, { type: 'OFFER', description: { type: 'offer', sdp: 'example offer' } });
+  const answer = receive(sender);
+  send(receiver, { type: 'ANSWER', description: { type: 'answer', sdp: 'example answer' } });
+  assert.equal((await answer).type, 'ANSWER');
+
+  const disconnected = receive(sender);
+  receiver.close();
+  assert.equal((await disconnected).type, 'PEER_OFFLINE');
+  const reconnect = await connect();
+  assert.equal((await join(reconnect, 'receiver', receiverJoin.reconnectToken, 'RECONNECT')).type, 'JOINED');
+  const wrongOrder = receive(reconnect);
+  send(reconnect, { type: 'ANSWER', description: { type: 'answer', sdp: 'unsolicited' } });
+  // A reconnected, approved receiver receives an approval event before the rejection.
+  const queued = await wrongOrder;
+  assert.equal(queued.type === 'APPROVE' ? (await receive(reconnect)).type : queued.type, 'ERROR');
+});

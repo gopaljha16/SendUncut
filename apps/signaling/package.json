@@ -1,0 +1,7 @@
+{
+  "name": "@senduncut/signaling",
+  "private": true,
+  "type": "module",
+  "scripts": { "start": "node src/server.mjs", "test": "node --test" },
+  "dependencies": { "fastify": "5.12.8", "ws": "8.23.0" }
+}

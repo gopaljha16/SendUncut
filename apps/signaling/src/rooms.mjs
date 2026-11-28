@@ -1,0 +1,54 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+
+export const tokenPattern = /^[\da-f]{64}$/;
+export const idPattern = /^[\da-f]{32}$/;
+const identifier = (bytes) => randomBytes(bytes).toString('hex');
+const hash = (secret) => createHash('sha256').update(secret).digest();
+const matches = (secret, expected) => typeof secret === 'string' && tokenPattern.test(secret) &&
+  Boolean(expected) && timingSafeEqual(hash(secret), expected);
+
+export function roomStore({ maxRooms = 500, idleMs = 30 * 60_000, maxAgeMs = 24 * 60 * 60_000, now = Date.now } = {}) {
+  const rooms = new Map();
+  const expires = (room) => Math.min(room.touched + idleMs, room.created + maxAgeMs);
+  const remove = (room) => {
+    rooms.delete(room.id);
+    for (const role of ['sender', 'receiver']) room[role].socket?.close(1000, 'Room closed');
+  };
+  const get = (id) => {
+    const room = rooms.get(id);
+    if (!room) return;
+    if (expires(room) > now()) return room;
+    remove(room);
+  };
+  const sweep = () => { for (const id of rooms.keys()) get(id); };
+
+  return {
+    create() {
+      sweep();
+      if (rooms.size >= maxRooms) return;
+      const id = identifier(16);
+      const senderToken = identifier(32);
+      const inviteToken = identifier(32);
+      const room = {
+        id, created: now(), touched: now(), approved: false, negotiation: 'offer',
+        sender: { join: hash(senderToken) }, receiver: { join: hash(inviteToken) },
+      };
+      rooms.set(id, room);
+      return { id, senderToken, inviteToken, expiresAt: expires(room) };
+    },
+    get,
+    sweep,
+    remove,
+    touch(room) { room.touched = now(); },
+    join(room, role, secret, reconnect) {
+      const peer = room[role];
+      if (peer.socket || (role === 'receiver' && !reconnect && !room.sender.socket)) return;
+      if (reconnect) return matches(secret, peer.reconnect) ? { peer } : undefined;
+      if (!matches(secret, peer.join)) return;
+      const issued = identifier(32);
+      peer.join = undefined;
+      peer.reconnect = hash(issued);
+      return { peer, issued };
+    },
+  };
+}
