@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>SendUncut transfer proof</title>
+</head>
+<body>
+  <main>
+    <h1>SendUncut transfer proof</h1>
+    <section id="send" hidden>
+      <label for="file">Choose a file</label>
+      <input type="file" id="file">
+      <button id="create" type="button" disabled>Create invitation</button>
+      <p><a id="invite" hidden>Open receiver tab</a></p>
+    </section>
+    <section id="receive" hidden>
+      <p id="incoming"></p>
+      <button id="save" type="button" disabled>Choose where to save</button>
+    </section>
+    <p id="status" role="status"></p>
+    <progress id="progress" aria-label="Transfer progress" value="0" max="1"></progress>
+    <output id="result"></output>
+  </main>
+  <script type="module" src="/transfer.mjs"></script>
+</body>
+</html>
