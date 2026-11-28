@@ -77,6 +77,7 @@ button, input { font: inherit; }
 .link-field { display: block; width: 100%; margin: 0 0 .65rem; padding: .6rem; background: var(--night); border: 1px solid var(--line); border-radius: .45rem; color: var(--light); }
 .verify-code { display: block; width: fit-content; margin: .8rem 0; padding: .65rem; background: var(--night); color: var(--accent); border-radius: .45rem; font: 650 clamp(.85rem, 4vw, 1.15rem) ui-monospace, monospace; }
 .workspace progress { display: block; width: 100%; accent-color: var(--indigo); }
+.transfer-statistics { display: flex; flex-wrap: wrap; gap: .3rem 1rem; margin: .55rem 0 1rem; color: var(--muted); font-size: .875rem; }
 @media (max-width: 720px) {
   .hero { grid-template-columns: 1fr; padding: 3rem 0; gap: 2rem; }
   .route-graphic { min-height: 13rem; }

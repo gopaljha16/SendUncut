@@ -28,6 +28,12 @@ export function formatBytes(bytes: number) {
   return new Intl.NumberFormat(undefined, { maximumFractionDigits: index ? 1 : 0 }).format(bytes / (1000 ** index)) + ' ' + units[index];
 }
 
+function formatDuration(seconds: number) {
+  if (seconds < 60) return Math.ceil(seconds) + ' sec';
+  if (seconds < 3600) return Math.ceil(seconds / 60) + ' min';
+  return (seconds / 3600).toFixed(1) + ' hr';
+}
+
 function signalBase() {
   const configured = process.env.NEXT_PUBLIC_SIGNAL_URL;
   if (configured) return new URL(configured).origin;
@@ -204,7 +210,14 @@ export default function Workspace() {
         <label className="field-label" htmlFor="transfer-progress">{formatBytes(snapshot.bytes)} of {formatBytes(snapshot.total)}</label>
         <progress id="transfer-progress" value={snapshot.total ? snapshot.bytes : (phase === 'complete' ? 1 : 0)}
           max={Math.max(snapshot.total, 1)} data-elapsed-ms={Math.round(snapshot.elapsedMs)} data-peak-buffered={snapshot.peakBuffered} />
-        <p>{snapshot.completed} of {fileTotal} files verified</p>
+        <div className="transfer-statistics">
+          <span>{snapshot.completed} of {fileTotal} files verified</span>
+          {phase === 'running' && Boolean(snapshot.bytesPerSecond) && <>
+            <span>{formatBytes(snapshot.bytesPerSecond!)}/s</span>
+            {snapshot.etaSeconds !== undefined && <span>{formatDuration(snapshot.etaSeconds)} remaining</span>}
+          </>}
+          {phase === 'complete' && <span>Finished in {formatDuration(snapshot.elapsedMs / 1_000)}</span>}
+        </div>
       </>}
       {phase === 'complete' && <>
         <p>SHA-256 matched for every file.</p>

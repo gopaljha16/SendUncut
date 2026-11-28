@@ -1,7 +1,8 @@
 export const VERSION = 1;
 export const FRAME_HEADER = 16;
 export const CHUNK_BYTES = 32 * 1024;
-export const BATCH_BYTES = 256 * 1024;
+export const BATCH_BYTES = 512 * 1024;
+export const CREDIT_BYTES = 4 * 1024 * 1024;
 export const MAX_CONTROL = 48 * 1024;
 export const MAX_FILES = 100;
 export const FALLBACK_BYTES = 128 * 1024 * 1024;

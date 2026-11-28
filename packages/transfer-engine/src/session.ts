@@ -1,5 +1,5 @@
 import {
-  BATCH_BYTES, CHUNK_BYTES, FRAME_HEADER, MAX_CONTROL, VERSION, decodeChunk, encodeChunk,
+  BATCH_BYTES, CHUNK_BYTES, CREDIT_BYTES, FRAME_HEADER, MAX_CONTROL, VERSION, decodeChunk, encodeChunk,
   readControl, readManifest, sha256Pattern, type Control, type Entry,
 } from '@senduncut/protocol';
 import type { Destination, OpenDestination } from './save';
@@ -10,6 +10,7 @@ export type Snapshot = {
   phase: Phase; entries: Entry[]; code?: string; approvedLocally?: boolean; invite?: string;
   expiresAt?: number; bytes: number; total: number; completed: number; path?: 'direct' | 'relay';
   elapsedMs: number; peakBuffered: number; hashes: string[]; message?: string;
+  bytesPerSecond?: number; etaSeconds?: number;
 };
 type Credential = { id: string; token: string; proof: string };
 type Signal = { type: string; description?: RTCSessionDescriptionInit; reconnectToken?: string };
@@ -18,7 +19,14 @@ const tokenPattern = /^[0-9a-f]{64}$/;
 const encoder = new TextEncoder();
 
 const toHex = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
-const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
+const reason = (error: unknown) => {
+  if (error instanceof DOMException) {
+    if (error.name === 'QuotaExceededError') return 'The destination is out of space. Free up space and try again.';
+    if (error.name === 'NotAllowedError') return 'The browser lost permission to write to the destination.';
+    if (error.name === 'NotReadableError') return 'The original file could not be read. Choose an accessible source file.';
+  }
+  return error instanceof Error ? error.message : String(error);
+};
 const terminal = (phase: Phase) => ['complete', 'failed', 'canceled'].includes(phase);
 
 class HashWorker {
@@ -93,6 +101,26 @@ function gather(peer: RTCPeerConnection) {
   });
 }
 
+function waitForDrain(channel: RTCDataChannel, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => fail('The network stopped accepting data.'), 30_000);
+    function clear() {
+      clearTimeout(timer);
+      channel.removeEventListener('bufferedamountlow', drained);
+      channel.removeEventListener('close', disconnected);
+      signal.removeEventListener('abort', disconnected);
+    }
+    function drained() { clear(); resolve(); }
+    function fail(message: string) { clear(); reject(new Error(message)); }
+    function disconnected() { fail('The transfer connection closed.'); }
+    channel.addEventListener('bufferedamountlow', drained, { once: true });
+    channel.addEventListener('close', disconnected, { once: true });
+    signal.addEventListener('abort', disconnected, { once: true });
+    if (signal.aborted || channel.readyState !== 'open') disconnected();
+    else if (channel.bufferedAmount <= channel.bufferedAmountLowThreshold) drained();
+  });
+}
+
 export class TransferSession {
   private snapshot: Snapshot = {
     phase: 'connecting', entries: [], bytes: 0, total: 0, completed: 0, elapsedMs: 0, peakBuffered: 0, hashes: [],
@@ -120,6 +148,7 @@ export class TransferSession {
   private paired = false;
   private started = 0;
   private lastUpdate = 0;
+  private speedSamples: { time: number; bytes: number }[] = [];
   private files: File[] = [];
 
   constructor(privateRole: Role, base: string, onChange: (state: Snapshot) => void) {
@@ -282,6 +311,7 @@ export class TransferSession {
     }
     this.data = channel;
     channel.binaryType = 'arraybuffer';
+    channel.bufferedAmountLowThreshold = 1024 * 1024;
     channel.onerror = () => this.fail('The direct transfer connection failed.');
     channel.onclose = () => { if (!this.finished) this.fail('The other person closed the connection.'); };
     channel.onopen = async () => {
@@ -304,7 +334,7 @@ export class TransferSession {
       const size = typeof data === 'string' ? data.length : data.byteLength;
       this.pendingBytes += size;
       this.trackBuffer(this.pendingBytes + (this.batch?.byteLength ?? 0));
-      if (this.pendingBytes > BATCH_BYTES * 2 + MAX_CONTROL) return this.fail('The peer exceeded the receive window.');
+      if (this.pendingBytes > CREDIT_BYTES + CHUNK_BYTES + MAX_CONTROL) return this.fail('The peer exceeded the receive window.');
       this.queue = this.queue.then(async () => {
         if (this.finished) return;
         if (typeof data === 'string') await this.handleControl(readControl(data));
@@ -337,7 +367,7 @@ export class TransferSession {
       if (this.finished) return;
       this.started = performance.now();
       this.update({ phase: 'running' });
-      this.sendControl('ACCEPT');
+      this.sendControl('ACCEPT', { credit: CREDIT_BYTES });
     } catch (error) { this.fail(reason(error)); }
   }
 
@@ -365,7 +395,12 @@ export class TransferSession {
     const now = performance.now();
     if (force || now - this.lastUpdate >= 120) {
       this.lastUpdate = now;
-      this.update({ elapsedMs: now - this.started });
+      this.speedSamples.push({ time: now, bytes: this.snapshot.bytes });
+      while (this.speedSamples.length > 1 && this.speedSamples[1].time < now - 5_000) this.speedSamples.shift();
+      const first = this.speedSamples[0];
+      const bytesPerSecond = now > first.time ? (this.snapshot.bytes - first.bytes) * 1000 / (now - first.time) : undefined;
+      const etaSeconds = bytesPerSecond ? Math.ceil((this.snapshot.total - this.snapshot.bytes) / bytesPerSecond) : undefined;
+      this.update({ elapsedMs: now - this.started, bytesPerSecond, etaSeconds });
     }
   }
 
@@ -374,11 +409,6 @@ export class TransferSession {
     const data = this.data;
     if (this.finished) return;
     if (!file || !data) throw new Error('The source file is unavailable.');
-    if (this.acknowledged === file.size) {
-      this.pendingDigest = await this.integrity().process('digest');
-      this.sendControl('FILE_END', { id: this.fileIndex, size: file.size, digest: this.pendingDigest });
-      return;
-    }
     const end = Math.min(file.size, this.sent + BATCH_BYTES);
     const buffer = await file.slice(this.sent, end).arrayBuffer();
     if (this.finished) return;
@@ -388,11 +418,27 @@ export class TransferSession {
     const chunkLimit = Math.min(CHUNK_BYTES, (negotiated || CHUNK_BYTES + FRAME_HEADER) - FRAME_HEADER);
     if (chunkLimit <= 0) throw new Error('The peer cannot receive transfer frames.');
     for (let cursor = 0; cursor < bytes.byteLength; cursor += chunkLimit) {
-      data.send(encodeChunk(this.fileIndex, this.sent + cursor, bytes.subarray(cursor, cursor + chunkLimit)));
+      const frame = encodeChunk(this.fileIndex, this.sent + cursor, bytes.subarray(cursor, cursor + chunkLimit));
+      if (data.bufferedAmount + frame.byteLength > CREDIT_BYTES) await waitForDrain(data, this.abort.signal);
+      if (this.finished) return;
+      data.send(frame);
       this.trackBuffer(buffer.byteLength + data.bufferedAmount);
     }
     this.sent = end;
     await this.integrity().process(buffer);
+  }
+
+  private async pump() {
+    const file = this.files[this.fileIndex];
+    if (this.finished || !file) return;
+    if (this.acknowledged === file.size && !this.pendingDigest) {
+      this.pendingDigest = await this.integrity().process('digest');
+      this.sendControl('FILE_END', { id: this.fileIndex, size: file.size, digest: this.pendingDigest });
+      return;
+    }
+    while (!this.finished && this.sent < file.size && this.sent - this.acknowledged < CREDIT_BYTES) {
+      await this.sendBatch();
+    }
   }
 
   private async receiveChunk(buffer: ArrayBuffer) {
@@ -438,9 +484,10 @@ export class TransferSession {
       return;
     }
     if (message.type === 'ACCEPT' && this.role === 'sender' && this.snapshot.phase === 'compare') {
+      if (message.credit !== CREDIT_BYTES) throw new Error('The recipient offered an invalid receive window.');
       this.started = performance.now();
       this.update({ phase: 'running' });
-      await this.sendBatch();
+      await this.pump();
       return;
     }
     if (this.snapshot.phase !== 'running') throw new Error('Unexpected transfer state.');
@@ -449,16 +496,18 @@ export class TransferSession {
   }
 
   private async senderControl(message: Control) {
-    if (message.type === 'ACK' && message.id === this.fileIndex && message.offset === this.sent && this.sent > this.acknowledged) {
-      this.progress(this.sent - this.acknowledged);
-      this.acknowledged = this.sent;
-      await this.sendBatch();
+    const nextOffset = Math.min(this.acknowledged + BATCH_BYTES, this.entry?.size ?? 0);
+    if (message.type === 'ACK' && message.id === this.fileIndex && message.offset === nextOffset &&
+        nextOffset <= this.sent && nextOffset > this.acknowledged) {
+      this.progress(nextOffset - this.acknowledged);
+      this.acknowledged = nextOffset;
+      await this.pump();
       return;
     }
     if (message.type === 'VERIFIED' && message.id === this.fileIndex && this.pendingDigest && message.digest === this.pendingDigest) {
       this.advance(this.pendingDigest);
       this.pendingDigest = undefined;
-      if (this.entry) await this.sendBatch();
+      if (this.entry) await this.pump();
       else {
         this.sendControl('TRANSFER_END');
         this.complete();
