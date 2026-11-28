@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import Workspace from './workspace';
+import ThemeSwitch from '../theme-switch';
 
 export const metadata: Metadata = {
   title: 'Private transfer',
@@ -10,7 +11,7 @@ export const metadata: Metadata = {
 
 export default function TransferPage() {
   return <main className="transfer-shell">
-    <Link className="wordmark" href="/"><span className="logo-mark" aria-hidden />SendUncut</Link>
+    <div className="workspace-title"><Link className="wordmark" href="/"><span className="logo-mark" aria-hidden />SendUncut</Link><ThemeSwitch /></div>
     <section className="transfer-card">
       <Workspace />
     </section>

@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import ThemeSwitch from './theme-switch';
 
 export default function Home() {
   return <>
@@ -6,7 +7,7 @@ export default function Home() {
     <header className="site-header">
       <Link className="wordmark" href="/" aria-label="SendUncut home"><span className="logo-mark" aria-hidden />SendUncut</Link>
       <nav aria-label="Main navigation"><a href="#how">How it works</a><a href="#faq">FAQ</a></nav>
-      <Link className="button small secondary" href="/transfer/">Open transfer</Link>
+      <div className="workspace-actions"><ThemeSwitch /><Link className="button small secondary" href="/transfer/">Open transfer</Link></div>
     </header>
     <main id="main">
       <section className="hero">

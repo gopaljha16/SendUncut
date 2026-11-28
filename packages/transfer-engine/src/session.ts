@@ -359,15 +359,24 @@ export class TransferSession {
     if (this.role === 'sender') this.sendControl('MANIFEST', { entries: this.snapshot.entries });
   }
 
-  async accept(openDestination: OpenDestination) {
+  private selectEntries(ids: unknown) {
+    if (!Array.isArray(ids) || !ids.length || ids.some((id) => !Number.isSafeInteger(id))) throw new Error('Choose at least one file.');
+    const selected = this.snapshot.entries.filter((entry) => ids.includes(entry.id));
+    if (selected.length !== ids.length) throw new Error('The selected files do not match the transfer.');
+    this.update({ entries: selected, total: selected.reduce((sum, entry) => sum + entry.size, 0) });
+    return selected;
+  }
+
+  async accept(openDestination: OpenDestination, ids: number[]) {
     if (this.role !== 'receiver' || this.snapshot.phase !== 'select-save' || this.openDestination) return;
     this.openDestination = openDestination;
     try {
+      this.selectEntries(ids);
       await this.prepareReceiver();
       if (this.finished) return;
       this.started = performance.now();
       this.update({ phase: 'running' });
-      this.sendControl('ACCEPT', { credit: CREDIT_BYTES });
+      this.sendControl('ACCEPT', { credit: CREDIT_BYTES, ids });
     } catch (error) { this.fail(reason(error)); }
   }
 
@@ -406,9 +415,10 @@ export class TransferSession {
 
   private async sendBatch() {
     const file = this.files[this.fileIndex];
+    const entry = this.entry;
     const data = this.data;
     if (this.finished) return;
-    if (!file || !data) throw new Error('The source file is unavailable.');
+    if (!file || !entry || !data) throw new Error('The source file is unavailable.');
     const end = Math.min(file.size, this.sent + BATCH_BYTES);
     const buffer = await file.slice(this.sent, end).arrayBuffer();
     if (this.finished) return;
@@ -418,7 +428,7 @@ export class TransferSession {
     const chunkLimit = Math.min(CHUNK_BYTES, (negotiated || CHUNK_BYTES + FRAME_HEADER) - FRAME_HEADER);
     if (chunkLimit <= 0) throw new Error('The peer cannot receive transfer frames.');
     for (let cursor = 0; cursor < bytes.byteLength; cursor += chunkLimit) {
-      const frame = encodeChunk(this.fileIndex, this.sent + cursor, bytes.subarray(cursor, cursor + chunkLimit));
+      const frame = encodeChunk(entry.id, this.sent + cursor, bytes.subarray(cursor, cursor + chunkLimit));
       if (data.bufferedAmount + frame.byteLength > CREDIT_BYTES) await waitForDrain(data, this.abort.signal);
       if (this.finished) return;
       data.send(frame);
@@ -430,10 +440,11 @@ export class TransferSession {
 
   private async pump() {
     const file = this.files[this.fileIndex];
-    if (this.finished || !file) return;
+    const entry = this.entry;
+    if (this.finished || !file || !entry) return;
     if (this.acknowledged === file.size && !this.pendingDigest) {
       this.pendingDigest = await this.integrity().process('digest');
-      this.sendControl('FILE_END', { id: this.fileIndex, size: file.size, digest: this.pendingDigest });
+      this.sendControl('FILE_END', { id: entry.id, size: file.size, digest: this.pendingDigest });
       return;
     }
     while (!this.finished && this.sent < file.size && this.sent - this.acknowledged < CREDIT_BYTES) {
@@ -447,7 +458,7 @@ export class TransferSession {
     }
     const { id, offset, bytes } = decodeChunk(buffer);
     const capacity = Math.min(this.entry.size - this.acknowledged, BATCH_BYTES);
-    if (id !== this.fileIndex || offset !== this.acknowledged + this.batchLength || this.batchLength + bytes.byteLength > capacity) {
+    if (id !== this.entry.id || offset !== this.acknowledged + this.batchLength || this.batchLength + bytes.byteLength > capacity) {
       throw new Error('Unexpected file offset or receive window.');
     }
     this.batch ??= new Uint8Array(capacity);
@@ -485,6 +496,7 @@ export class TransferSession {
     }
     if (message.type === 'ACCEPT' && this.role === 'sender' && this.snapshot.phase === 'compare') {
       if (message.credit !== CREDIT_BYTES) throw new Error('The recipient offered an invalid receive window.');
+      this.files = this.selectEntries(message.ids).map((entry) => this.files[entry.id]);
       this.started = performance.now();
       this.update({ phase: 'running' });
       await this.pump();
@@ -497,14 +509,15 @@ export class TransferSession {
 
   private async senderControl(message: Control) {
     const nextOffset = Math.min(this.acknowledged + BATCH_BYTES, this.entry?.size ?? 0);
-    if (message.type === 'ACK' && message.id === this.fileIndex && message.offset === nextOffset &&
+    const id = this.entry?.id;
+    if (message.type === 'ACK' && message.id === id && message.offset === nextOffset &&
         nextOffset <= this.sent && nextOffset > this.acknowledged) {
       this.progress(nextOffset - this.acknowledged);
       this.acknowledged = nextOffset;
       await this.pump();
       return;
     }
-    if (message.type === 'VERIFIED' && message.id === this.fileIndex && this.pendingDigest && message.digest === this.pendingDigest) {
+    if (message.type === 'VERIFIED' && message.id === id && this.pendingDigest && message.digest === this.pendingDigest) {
       this.advance(this.pendingDigest);
       this.pendingDigest = undefined;
       if (this.entry) await this.pump();
@@ -519,7 +532,7 @@ export class TransferSession {
 
   private async receiverControl(message: Control) {
     if (message.type === 'TRANSFER_END' && !this.entry) return this.complete();
-    if (message.type !== 'FILE_END' || !this.entry || !this.writer || message.id !== this.fileIndex ||
+    if (message.type !== 'FILE_END' || !this.entry || !this.writer || message.id !== this.entry.id ||
         message.size !== this.entry.size || this.acknowledged !== this.entry.size ||
         typeof message.digest !== 'string' || !sha256Pattern.test(message.digest)) {
       throw new Error('The file ended before all bytes arrived.');
@@ -528,7 +541,7 @@ export class TransferSession {
     if (digest !== message.digest) throw new Error('The saved file failed its SHA-256 check.');
     await this.writer.close();
     this.writer = undefined;
-    const id = this.fileIndex;
+    const id = this.entry.id;
     this.advance(digest);
     if (this.entry) await this.prepareReceiver();
     if (!this.finished) this.sendControl('VERIFIED', { id, digest });

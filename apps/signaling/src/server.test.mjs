@@ -20,7 +20,11 @@ function send(socket, frame) {
 test('room leases enforce idle time and absolute expiry', () => {
   let now = 0;
   const store = roomStore({ now: () => now, idleMs: 10, maxAgeMs: 18, maxRooms: 1 });
-  const { id } = store.create();
+  const { id, senderToken, inviteToken } = store.create();
+  const room = store.get(id);
+  const sender = store.join(room, 'sender', senderToken, false);
+  sender.peer.socket = { close() {} };
+  assert.ok(store.join(room, 'receiver', inviteToken, false));
   assert.equal(store.create(), undefined);
   now = 9;
   store.touch(store.get(id));
@@ -29,6 +33,16 @@ test('room leases enforce idle time and absolute expiry', () => {
   now = 18;
   assert.equal(store.get(id), undefined);
   assert.ok(store.create());
+});
+
+test('a waiting sender cannot extend an unused invitation past its original expiry', () => {
+  let now = 0;
+  const store = roomStore({ now: () => now, idleMs: 10, maxAgeMs: 60 });
+  const { id, expiresAt } = store.create();
+  now = 9;
+  store.touch(store.get(id));
+  now = expiresAt;
+  assert.equal(store.get(id), undefined);
 });
 
 test('signaling checks origins, one-time roles, approval and negotiation order', { timeout: 15_000 }, async (t) => {

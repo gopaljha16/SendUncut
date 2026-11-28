@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Snapshot, TransferSession as Session } from '@senduncut/transfer-engine';
+import ShareTools from './share-tools';
 
 type Download = { id: number; name: string; url: string };
 type SaveModule = typeof import('@senduncut/transfer-engine/save');
@@ -55,7 +56,8 @@ export default function Workspace() {
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [saveCapability, setSaveCapability] = useState({ disk: false, downloads: false });
+  const [saveCapability, setSaveCapability] = useState({ single: false, folder: false, downloadLimit: 0 });
+  const [excluded, setExcluded] = useState(() => new Set<number>());
   const active = snapshot && !['complete', 'failed', 'canceled'].includes(snapshot.phase);
   const isInvitation = fragment.startsWith('#') && fragment.length > 1;
 
@@ -86,7 +88,7 @@ export default function Workspace() {
       saveModule.current = save;
       const session = new engine.TransferSession(nextRole, signalBase(), (state) => {
         if (state.phase === 'select-save') {
-          setSaveCapability({ disk: save.canSaveToDisk(state.entries.length), downloads: state.total <= save.FALLBACK_BYTES });
+          setSaveCapability({ single: save.canSaveToDisk(1), folder: save.canSaveToDisk(2), downloadLimit: save.FALLBACK_BYTES });
         }
         setSnapshot(state);
       });
@@ -101,16 +103,16 @@ export default function Workspace() {
   }
 
   async function chooseSave(useDownload: boolean) {
-    if (!snapshot || !saveModule.current || busy) return;
+    if (!snapshot || !saveModule.current || busy || !selected.length) return;
     setBusy(true);
     setMessage('');
     try {
-      const open = await saveModule.current.chooseDestination(snapshot.entries, useDownload, (entry, blob) => {
+      const open = await saveModule.current.chooseDestination(selected, useDownload, (entry, blob) => {
         const url = URL.createObjectURL(blob);
         objectUrls.current.push(url);
         setDownloads((previous) => [...previous, { id: entry.id, name: entry.name, url }]);
       });
-      await current.current?.accept(open);
+      await current.current?.accept(open, selected.map(({ id }) => id));
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'AbortError')) {
         setMessage(error instanceof Error ? error.message : 'The save location could not be opened.');
@@ -120,14 +122,6 @@ export default function Workspace() {
     }
   }
 
-  async function copyInvite() {
-    if (!snapshot?.invite) return;
-    try {
-      await navigator.clipboard.writeText(snapshot.invite);
-      setMessage('Invitation copied.');
-    } catch { setMessage('Select and copy the invitation link below.'); }
-  }
-
   function reset() {
     current.current?.dispose();
     current.current = null;
@@ -135,14 +129,18 @@ export default function Workspace() {
     setDownloads([]);
     setSnapshot(undefined);
     setFiles([]);
+    setExcluded(new Set());
     setRole(undefined);
     setMessage('');
   }
 
   const total = files.reduce((sum, file) => sum + file.size, 0);
+  const selected = snapshot?.entries.filter(({ id }) => !excluded.has(id)) ?? [];
+  const diskSave = selected.length === 1 ? saveCapability.single : saveCapability.folder;
+  const selectedSize = selected.reduce((sum, file) => sum + file.size, 0);
   const fileTotal = snapshot?.entries.length ?? 0;
   const phase = snapshot?.phase;
-  const canShare = role === 'sender' && snapshot?.invite && (phase === 'waiting' || phase === 'approval');
+  const canShare = role === 'sender' && (phase === 'waiting' || phase === 'approval');
   return <div className="workspace">
     {!snapshot && (isInvitation && role !== 'sender' ? <>
       <h1>Receive original files</h1>
@@ -178,12 +176,7 @@ export default function Workspace() {
         {snapshot.path === 'direct' && <span className="path-tag">Direct connection</span>}
       </div>
       {snapshot.message && <p role="alert">{snapshot.message}</p>}
-      {canShare && <>
-        <p>Send this link to the intended recipient. It contains the information needed to join and verify this transfer.</p>
-        <label className="field-label" htmlFor="invitation">Private invitation link</label>
-        <input id="invitation" className="link-field" value={snapshot.invite} readOnly onFocus={(event) => event.target.select()} />
-        <button type="button" className="button secondary" onClick={copyInvite}>Copy invitation</button>
-      </>}
+      {canShare && snapshot.invite && <ShareTools invite={snapshot.invite} expiresAt={snapshot.expiresAt} />}
       {phase === 'approval' && <button type="button" className="button" onClick={() => current.current?.approve()}>Approve recipient</button>}
       {phase === 'compare' && <>
         <p>Compare this code with the other person over a channel you already trust. Continue only when every group matches.</p>
@@ -195,14 +188,22 @@ export default function Workspace() {
       {fileTotal > 0 && ['select-save', 'running', 'complete'].includes(phase ?? '') &&
         <ul className="file-list" aria-label="Transfer files">
           {snapshot.entries.map((entry, index) => <li key={entry.id}>
+            {phase === 'select-save' && fileTotal > 1 && <input type="checkbox" aria-label={'Save ' + entry.name}
+              checked={!excluded.has(entry.id)} onChange={(event) => {
+                const next = new Set(excluded);
+                if (event.target.checked) next.delete(entry.id);
+                else next.add(entry.id);
+                setExcluded(next);
+              }} />}
             <span className="file-name">{entry.name}</span><span>{formatBytes(entry.size)}</span>
             {index < snapshot.completed && <span className="verified">Verified</span>}
           </li>)}
         </ul>}
       {phase === 'select-save' && <>
-        {saveCapability.disk ? <button type="button" className="button" disabled={busy}
-          onClick={() => chooseSave(false)}>{fileTotal === 1 ? 'Choose save location' : 'Choose destination folder'}</button>
-          : saveCapability.downloads ? <button type="button" className="button" disabled={busy}
+        {!selected.length ? <p>Select at least one file to continue.</p>
+          : diskSave ? <button type="button" className="button" disabled={busy}
+            onClick={() => chooseSave(false)}>{selected.length === 1 ? 'Choose save location' : 'Choose destination folder'}</button>
+          : selectedSize <= saveCapability.downloadLimit ? <button type="button" className="button" disabled={busy}
             onClick={() => chooseSave(true)}>Prepare downloads</button>
             : <p>This browser cannot save a transfer this large. Open the invitation in desktop Chrome or Edge.</p>}
       </>}

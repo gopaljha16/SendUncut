@@ -9,7 +9,9 @@ const matches = (secret, expected) => typeof secret === 'string' && tokenPattern
 
 export function roomStore({ maxRooms = 500, idleMs = 30 * 60_000, maxAgeMs = 24 * 60 * 60_000, now = Date.now } = {}) {
   const rooms = new Map();
-  const expires = (room) => Math.min(room.touched + idleMs, room.created + maxAgeMs);
+  const expires = (room) => Math.min(
+    room.touched + idleMs, room.created + maxAgeMs, room.receiver.join ? room.receiver.inviteExpires : Infinity,
+  );
   const remove = (room) => {
     rooms.delete(room.id);
     for (const role of ['sender', 'receiver']) room[role].socket?.close(1000, 'Room closed');
@@ -29,9 +31,10 @@ export function roomStore({ maxRooms = 500, idleMs = 30 * 60_000, maxAgeMs = 24 
       const id = identifier(16);
       const senderToken = identifier(32);
       const inviteToken = identifier(32);
+      const created = now();
       const room = {
-        id, created: now(), touched: now(), approved: false, negotiation: 'offer',
-        sender: { join: hash(senderToken) }, receiver: { join: hash(inviteToken) },
+        id, created, touched: created, approved: false, negotiation: 'offer',
+        sender: { join: hash(senderToken) }, receiver: { join: hash(inviteToken), inviteExpires: created + idleMs },
       };
       rooms.set(id, room);
       return { id, senderToken, inviteToken, expiresAt: expires(room) };

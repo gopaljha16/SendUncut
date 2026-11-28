@@ -73,13 +73,20 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
   }
   const name = 'random-source.bin';
   const source = join(folder, name);
+  const excludedSource = join(folder, 'excluded.bin');
   await makeSource(source, size);
+  await makeSource(excludedSource, 16);
   const expected = await digest(source);
 
   await sender.goto(origin + '/transfer/');
-  await sender.getByLabel('Choose files').setInputFiles(source);
+  await sender.getByLabel('Choose files').setInputFiles([excludedSource, source]);
   await sender.getByRole('button', { name: 'Create invitation' }).click();
   const invite = await sender.getByLabel('Private invitation link').inputValue();
+  await sender.getByRole('button', { name: 'Show QR code' }).click();
+  await sender.waitForFunction(() => {
+    const qr = document.querySelector('canvas[aria-label="QR code for the private invitation"]');
+    return qr?.getContext('2d')?.getImageData(0, 0, 1, 1).data[3] === 255;
+  });
   await receiver.goto(invite);
   await receiver.getByRole('button', { name: 'Join transfer' }).click();
   assert.equal(await receiver.getByText(name, { exact: true }).count(), 0);
@@ -91,6 +98,7 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
   await sender.getByRole('button', { name: 'Codes match' }).click();
   assert.equal(await receiver.getByText(name, { exact: true }).count(), 0);
   await receiver.getByRole('button', { name: 'Codes match' }).click();
+  await receiver.getByRole('checkbox', { name: 'Save excluded.bin' }).uncheck();
   const sampler = setInterval(() => sampleHeaps().catch(() => {}), 1_000);
   try {
     await sampleHeaps();
@@ -123,6 +131,11 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
   const saved = join(folder, 'received.bin');
   await (await event).saveAs(saved);
   assert.equal(await digest(saved), expected);
+  assert.equal(await receiver.evaluate(async () => {
+    const directory = await navigator.storage.getDirectory();
+    try { await directory.getFileHandle('excluded.bin'); return true; }
+    catch (error) { if (error.name === 'NotFoundError') return false; throw error; }
+  }), false);
   t.diagnostic(JSON.stringify({
     size, sha256: expected, elapsedMs: elapsed, mbps: elapsed ? Math.round(size * .08 / elapsed) / 10 : 0,
     peakBufferBytes, sampledJsHeapBytes: heapPeaks,
