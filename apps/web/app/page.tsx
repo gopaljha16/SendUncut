@@ -42,6 +42,15 @@ export default function Home() {
         <details><summary>Which browser should I use?</summary><p>Desktop Chrome and Edge support saving directly to disk. Other browsers may have tighter file size limits.</p></details>
       </section>
     </main>
-    <footer className="site-footer"><Link className="wordmark" href="/"><span className="logo-mark" aria-hidden />SendUncut</Link></footer>
+    <footer className="site-footer">
+      <Link className="wordmark" href="/"><span className="logo-mark" aria-hidden />SendUncut</Link>
+      <nav className="workspace-actions" aria-label="Footer navigation">
+        <Link href="/send-video-without-compression/">Video sharing</Link>
+        <Link href="/tools/transfer-time-calculator/">Transfer calculator</Link>
+        <Link href="/help/">Help</Link>
+        <Link href="/privacy/">Privacy</Link>
+        <Link href="/terms/">Acceptable use</Link>
+      </nav>
+    </footer>
   </>;
 }

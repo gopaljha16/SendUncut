@@ -29,7 +29,7 @@ test('the static export supports keyboard navigation and keeps private routes ou
   });
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 375, height: 800 } });
+  const page = await browser.newPage({ viewport: { width: 375, height: 800 }, locale: 'en-US' });
   await page.goto('http://127.0.0.1:' + server.address().port);
   await page.keyboard.press('Tab');
   assert.equal(await page.locator(':focus').textContent(), 'Skip to content');
@@ -44,4 +44,7 @@ test('the static export supports keyboard navigation and keeps private routes ou
     document.querySelector('button[aria-label="Light theme"]')?.getAttribute('aria-pressed') === 'true');
   assert.match(await page.locator('meta[name=robots]').getAttribute('content'), /noindex/);
   assert.equal(await page.locator('meta[name=referrer]').getAttribute('content'), 'no-referrer');
+  await page.goto('http://127.0.0.1:' + server.address().port + '/tools/transfer-time-calculator/');
+  await page.getByLabel('Total file size (GB)').fill('2');
+  await page.waitForFunction(() => document.querySelector('output')?.textContent === '5.33 minutes');
 });

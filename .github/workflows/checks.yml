@@ -25,3 +25,6 @@ jobs:
       - run: pnpm test:foundation
       - run: pnpm test:transfer
       - run: pnpm test:reliability
+      - run: pnpm test:transfer
+        env:
+          TRANSFER_TEST_TLS: "1"

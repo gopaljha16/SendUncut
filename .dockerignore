@@ -1,0 +1,12 @@
+.git
+.github
+.local
+**/node_modules
+**/.next
+**/out
+**/*.md
+docs
+.env
+.env.*
+test-results
+playwright-report
