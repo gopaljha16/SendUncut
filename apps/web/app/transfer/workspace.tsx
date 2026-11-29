@@ -12,6 +12,7 @@ const subscribeHash = (notify: () => void) => {
   window.addEventListener('hashchange', notify);
   return () => window.removeEventListener('hashchange', notify);
 };
+
 const initialPhase = {
   connecting: 'Connecting',
   waiting: 'Waiting for the other person',
@@ -23,6 +24,20 @@ const initialPhase = {
   failed: 'Transfer interrupted',
   canceled: 'Transfer canceled',
 };
+
+const phaseSteps = [
+  { id: 'prepare', label: 'Select' },
+  { id: 'verify', label: 'Verify' },
+  { id: 'stream', label: 'Stream' },
+  { id: 'done', label: 'Verified' },
+] as const;
+
+function currentStepIndex(phase?: Snapshot['phase']) {
+  if (!phase || phase === 'connecting' || phase === 'waiting') return 0;
+  if (phase === 'approval' || phase === 'compare') return 1;
+  if (phase === 'select-save' || phase === 'running') return 2;
+  return 3;
+}
 
 export function formatBytes(bytes: number) {
   const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
@@ -93,7 +108,8 @@ export default function Workspace() {
     setRole(nextRole);
     try {
       const [engine, save] = await Promise.all([
-        import('@senduncut/transfer-engine'), import('@senduncut/transfer-engine/save'),
+        import('@senduncut/transfer-engine'),
+        import('@senduncut/transfer-engine/save'),
       ]);
       saveModule.current = save;
       const session = new engine.TransferSession(nextRole, signalBase(), (state) => {
@@ -117,12 +133,13 @@ export default function Workspace() {
     setBusy(true);
     setMessage('');
     try {
-      const open = resumable ? await saveModule.current.chooseResumableDestination(selected[0])
+      const open = resumable
+        ? await saveModule.current.chooseResumableDestination(selected[0])
         : await saveModule.current.chooseDestination(selected, useDownload, (entry, blob) => {
-        const url = URL.createObjectURL(blob);
-        objectUrls.current.push(url);
-        setDownloads((previous) => [...previous, { id: entry.id, name: entry.name, url }]);
-      });
+            const url = URL.createObjectURL(blob);
+            objectUrls.current.push(url);
+            setDownloads((previous) => [...previous, { id: entry.id, name: entry.name, url }]);
+          });
       await current.current?.accept(open, selected.map(({ id }) => id));
     } catch (error) {
       if (!(error instanceof DOMException && error.name === 'AbortError')) {
@@ -142,13 +159,19 @@ export default function Workspace() {
       if (!transferIsActive.current) return await sentinel.release();
       wakeLock.current = sentinel;
       setKeepAwake(true);
-      sentinel.addEventListener('release', () => {
-        if (wakeLock.current === sentinel) {
-          wakeLock.current = null;
-          setKeepAwake(false);
-        }
-      }, { once: true });
-    } catch { setMessage('The browser could not keep the screen awake. Keep this tab open.'); }
+      sentinel.addEventListener(
+        'release',
+        () => {
+          if (wakeLock.current === sentinel) {
+            wakeLock.current = null;
+            setKeepAwake(false);
+          }
+        },
+        { once: true }
+      );
+    } catch {
+      setMessage('The browser could not keep the screen awake. Keep this tab open.');
+    }
   }
 
   function reset(keepFiles = false) {
@@ -171,126 +194,358 @@ export default function Workspace() {
   const fileTotal = snapshot?.entries.length ?? 0;
   const phase = snapshot?.phase;
   const canShare = role === 'sender' && (phase === 'waiting' || phase === 'approval');
-  return <div className="workspace">
-    {!snapshot && (isInvitation && role !== 'sender' ? <>
-      <h1>Receive original files</h1>
-      <p>Join when the sender is online. Compare the verification code with them before accepting any files.</p>
-      <button type="button" className="button" disabled={busy} onClick={() => start('receiver')}>Join transfer</button>
-    </> : <>
-      <h1>Send original files</h1>
-      <p>Keep both tabs open until the transfer finishes. After a refresh, create a new invitation. A recipient using checkpoint saving can continue a single file from its last saved checkpoint.</p>
-      <div className={'drop-target' + (dragging ? ' dragging' : '')}
-        onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
-        onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
-        onDrop={(event) => { event.preventDefault(); setDragging(false); if (!busy) addFiles(event.dataTransfer.files); }}>
-        <label htmlFor="source-files">Choose files</label>
-        <input id="source-files" type="file" multiple disabled={busy}
-          onChange={(event) => { if (event.target.files) addFiles(event.target.files); event.target.value = ''; }} />
-        <label htmlFor="source-folder">Choose folder</label>
-        <input id="source-folder" type="file" multiple disabled={busy} ref={(input) => input?.setAttribute('webkitdirectory', '')}
-          onChange={(event) => { if (event.target.files) addFiles(event.target.files); event.target.value = ''; }} />
-        <p>Or drag files here.</p>
-      </div>
-      {files.length > 0 && <>
-        <ul className="file-list" aria-label="Selected files">
-          {files.map((file, index) => <li key={file.name + '-' + index}>
-            <span className="file-name">{file.webkitRelativePath || file.name}</span><span>{formatBytes(file.size)}</span>
-            <button type="button" className="text-button" aria-label={'Remove ' + file.name} disabled={busy}
-              onClick={() => setFiles(files.filter((_, position) => position !== index))}>Remove</button>
-          </li>)}
-        </ul>
-        <p>{files.length} {files.length === 1 ? 'file' : 'files'} · {formatBytes(total)}</p>
-      </>}
-      <button type="button" className="button" disabled={!files.length || busy} onClick={() => start('sender')}>Create invitation</button>
-    </>)}
-    {snapshot && <>
-      <div className="workspace-title">
-        <h1>{snapshot.phase === 'running' && snapshot.paused ? 'Transfer paused' : initialPhase[snapshot.phase]}</h1>
-        {snapshot.path === 'direct' && <span className="path-tag">Direct connection</span>}
-      </div>
-      {snapshot.message && <p role="alert">{snapshot.message}</p>}
-      {active && snapshot.connection && <p role="status">
-        {snapshot.connection === 'reconnecting' ? 'Trying to restore the direct connection.' : 'Reconnecting to the invitation service.'}
-      </p>}
-      {canShare && snapshot.invite && <ShareTools invite={snapshot.invite} expiresAt={snapshot.expiresAt} />}
-      {phase === 'approval' && <button type="button" className="button" onClick={() => current.current?.approve()}>Approve recipient</button>}
-      {phase === 'compare' && <>
-        <p>Compare this code with the other person over a channel you already trust. Continue only when every group matches.</p>
-        <output className="verify-code" aria-label="Peer verification code">{snapshot.code}</output>
-        <button type="button" className="button" disabled={snapshot.approvedLocally}
-          onClick={() => current.current?.compare()}>Codes match</button>
-        {snapshot.approvedLocally && <p role="status">Waiting for the other person to finish verification or choose a destination.</p>}
-      </>}
-      {fileTotal > 0 && ['select-save', 'running', 'complete'].includes(phase ?? '') &&
-        <ul className="file-list" aria-label="Transfer files">
-          {snapshot.entries.map((entry, index) => {
-            const name = [...(entry.folders ?? []), entry.name].join('/');
-            return <li key={entry.id}>
-            {phase === 'select-save' && fileTotal > 1 && <input type="checkbox" aria-label={'Save ' + name}
-              checked={!excluded.has(entry.id)} onChange={(event) => {
-                const next = new Set(excluded);
-                if (event.target.checked) next.delete(entry.id);
-                else next.add(entry.id);
-                setExcluded(next);
-              }} />}
-            <span className="file-name">{name}</span><span>{formatBytes(entry.size)}</span>
-            {index < snapshot.completed && <span className="verified">Verified</span>}
-          </li>;
-          })}
-        </ul>}
-      {phase === 'select-save' && <>
-        {!selected.length ? <p>Select at least one file to continue.</p>
-          : diskSave ? <button type="button" className="button" disabled={busy}
-            onClick={() => chooseSave(false)}>{directorySave ? 'Choose destination folder' : 'Choose save location'}</button>
-          : selectedSize <= saveCapability.downloadLimit ? <button type="button" className="button" disabled={busy}
-            onClick={() => chooseSave(true)}>Prepare downloads</button>
-            : <p>This browser cannot save a transfer this large. Ask the sender for a new invitation and open it in desktop Chrome or Edge.</p>}
-        {selected.length === 1 && !directorySave && diskSave && snapshot.resumable && <>
-          <button type="button" className="button secondary" disabled={busy} onClick={() => chooseSave(false, true)}>Save with checkpoints</button>
-          <p>Choose an empty file or your previous partial download. If either tab closes, use a fresh invitation and select the same file here. Keep it until both people see Transfer verified. Checking a large file can take time.</p>
-        </>}
-      </>}
-      {['running', 'complete'].includes(phase ?? '') && <>
-        <label className="field-label" htmlFor="transfer-progress">{formatBytes(snapshot.bytes)} of {formatBytes(snapshot.total)}</label>
-        <progress id="transfer-progress" value={snapshot.total ? snapshot.bytes : (phase === 'complete' ? 1 : 0)}
-          max={Math.max(snapshot.total, 1)} data-elapsed-ms={Math.round(snapshot.elapsedMs)} data-peak-buffered={snapshot.peakBuffered} />
-        <div className="transfer-statistics">
-          <span>{snapshot.completed} of {fileTotal} files verified</span>
-          {phase === 'running' && Boolean(snapshot.bytesPerSecond) && <>
-            <span>{formatBytes(snapshot.bytesPerSecond!)}/s</span>
-            {snapshot.etaSeconds !== undefined && <span>{formatDuration(snapshot.etaSeconds)} remaining</span>}
-          </>}
-          {phase === 'complete' && <span>Finished in {formatDuration(snapshot.elapsedMs / 1_000)}</span>}
+  const activeStep = currentStepIndex(phase);
+  const isErrorTerminal = phase === 'failed' || phase === 'canceled';
+
+  return (
+    <div className="workspace">
+      <ol className="phase-stepper" aria-label="Transfer phases">
+        {phaseSteps.map((step, index) => {
+          const isComplete = phase === 'complete' || index < activeStep;
+          const isCurrent = !isComplete && index === activeStep;
+          const stepLabel = index === 0 && isInvitation && !snapshot ? 'Join' : step.label;
+          const stepClass = [
+            'phase-step',
+            isComplete && !isErrorTerminal ? 'is-done' : '',
+            isCurrent && !isErrorTerminal ? 'is-active' : '',
+            index === activeStep && isErrorTerminal ? 'is-failed' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return (
+            <li key={step.id} className={stepClass} aria-current={isCurrent ? 'step' : undefined}>
+              <span className="phase-step-num" aria-hidden="true">
+                {isComplete && !isErrorTerminal ? '✓' : index + 1}
+              </span>
+              <span>{stepLabel}</span>
+            </li>
+          );
+        })}
+      </ol>
+
+      {!snapshot && (
+        <div className="phase-panel" key={isInvitation && role !== 'sender' ? 'invite' : 'compose'}>
+          {isInvitation && role !== 'sender' ? (
+            <>
+              <h1>Receive original files</h1>
+              <p>Join when the sender is online. Compare the verification code with them before accepting any files.</p>
+              <button type="button" className="button" disabled={busy} onClick={() => start('receiver')}>
+                Join transfer
+              </button>
+            </>
+          ) : (
+            <>
+              <h1>Send original files</h1>
+              <p>
+                Keep both tabs open until the transfer finishes. After a refresh, create a new invitation. A recipient using checkpoint saving can continue a single file from its last saved checkpoint.
+              </p>
+              <div
+                className={'drop-target' + (dragging ? ' dragging' : '')}
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  setDragging(true);
+                }}
+                onDragLeave={(event) => {
+                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
+                }}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  setDragging(false);
+                  if (!busy) addFiles(event.dataTransfer.files);
+                }}
+              >
+                <div className="drop-grid">
+                  <div className="drop-picker-box">
+                    <label htmlFor="source-files">Choose files</label>
+                    <input
+                      id="source-files"
+                      type="file"
+                      multiple
+                      disabled={busy}
+                      onChange={(event) => {
+                        if (event.target.files) addFiles(event.target.files);
+                        event.target.value = '';
+                      }}
+                    />
+                  </div>
+                  <div className="drop-picker-box">
+                    <label htmlFor="source-folder">Choose folder</label>
+                    <input
+                      id="source-folder"
+                      type="file"
+                      multiple
+                      disabled={busy}
+                      ref={(input) => input?.setAttribute('webkitdirectory', '')}
+                      onChange={(event) => {
+                        if (event.target.files) addFiles(event.target.files);
+                        event.target.value = '';
+                      }}
+                    />
+                  </div>
+                </div>
+                <p>Or drag files anywhere into this box.</p>
+              </div>
+              {files.length > 0 && (
+                <>
+                  <div className="file-summary tabular">
+                    <span>
+                      {files.length} {files.length === 1 ? 'file' : 'files'} ready
+                    </span>
+                    <span className="file-size">{formatBytes(total)}</span>
+                  </div>
+                  <ul className="file-list" aria-label="Selected files">
+                    {files.map((file, index) => (
+                      <li key={file.name + '-' + index}>
+                        <span className="file-name">{file.webkitRelativePath || file.name}</span>
+                        <span className="file-size">{formatBytes(file.size)}</span>
+                        <button
+                          type="button"
+                          className="text-button"
+                          aria-label={'Remove ' + file.name}
+                          disabled={busy}
+                          onClick={() => setFiles(files.filter((_, position) => position !== index))}
+                        >
+                          Remove
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </>
+              )}
+              <button type="button" className="button" disabled={!files.length || busy} onClick={() => start('sender')}>
+                Create invitation
+              </button>
+            </>
+          )}
         </div>
-      </>}
-      {phase === 'complete' && <>
-        <p>SHA-256 matched for every file.</p>
-        <details>
-          <summary>View SHA-256 hashes</summary>
-          <dl className="verification-hashes">{snapshot.entries.map((entry, index) => <div key={entry.id}>
-            <dt>{[...(entry.folders ?? []), entry.name].join('/')}</dt>
-            <dd><code>{snapshot.hashes[index]}</code></dd>
-          </div>)}</dl>
-        </details>
-        {downloads.length > 0 && <ul className="file-list" aria-label="Verified downloads">{downloads.map((file) =>
-          <li key={file.id}><span className="file-name">{file.name}</span><a href={file.url} download={file.name}>Download</a></li>)}</ul>}
-      </>}
-      {phase === 'running' && <div className="workspace-actions">
-        <button type="button" className="button secondary" disabled={snapshot.paused && !snapshot.pausedLocally}
-          onClick={() => current.current?.setPaused(!snapshot.pausedLocally)}>
-          {snapshot.pausedLocally ? 'Resume transfer' : 'Pause transfer'}
-        </button>
-        <button type="button" className="button secondary" aria-pressed={keepAwake} onClick={toggleWakeLock}>
-          Keep screen awake
-        </button>
-      </div>}
-      {active && <button type="button" className="text-button cancel" onClick={() => current.current?.cancel()}>Cancel transfer</button>}
-      {phase === 'failed' && role === 'receiver' && <p>Ask the sender for a fresh invitation. Open it to try again.</p>}
-      {!active && <button type="button" className="button secondary" onClick={() => reset(phase === 'failed' && role === 'sender')}>
-        {phase === 'failed' && role === 'sender' ? 'Retry with selected files' : 'Start over'}</button>}
-    </>}
-    {(!snapshot || phase === 'complete') && <LocalHistory
-      key={phase ?? 'idle'} result={phase === 'complete' ? { bytes: snapshot!.bytes, count: snapshot!.completed } : undefined} />}
-    {message && <p role="status">{message}</p>}
-  </div>;
+      )}
+
+      {snapshot && (
+        <div className="phase-panel" key={phase}>
+          <div className="workspace-title">
+            <h1>{snapshot.phase === 'running' && snapshot.paused ? 'Transfer paused' : initialPhase[snapshot.phase]}</h1>
+            {snapshot.path === 'direct' && <span className="path-tag">Direct connection</span>}
+          </div>
+
+          {snapshot.message && (
+            <p className="status-banner alert" role="alert">
+              {snapshot.message}
+            </p>
+          )}
+
+          {active && snapshot.connection && (
+            <p className="status-banner warning" role="status">
+              {snapshot.connection === 'reconnecting'
+                ? 'Trying to restore the direct connection.'
+                : 'Reconnecting to the invitation service.'}
+            </p>
+          )}
+
+          {canShare && snapshot.invite && <ShareTools invite={snapshot.invite} expiresAt={snapshot.expiresAt} />}
+
+          {phase === 'approval' && (
+            <button type="button" className="button" onClick={() => current.current?.approve()}>
+              Approve recipient
+            </button>
+          )}
+
+          {phase === 'compare' && (
+            <div className="verify-box">
+              <p>Compare this code with the other person over a channel you already trust. Continue only when every group matches.</p>
+              <output className="verify-code" aria-label="Peer verification code">
+                {snapshot.code}
+              </output>
+              <div>
+                <button type="button" className="button" disabled={snapshot.approvedLocally} onClick={() => current.current?.compare()}>
+                  Codes match
+                </button>
+              </div>
+              {snapshot.approvedLocally && (
+                <p className="checkpoint-note" role="status">
+                  Waiting for the other person to finish verification or choose a destination.
+                </p>
+              )}
+            </div>
+          )}
+
+          {fileTotal > 0 && ['select-save', 'running', 'complete'].includes(phase ?? '') && (
+            <ul className="file-list" aria-label="Transfer files">
+              {snapshot.entries.map((entry, index) => {
+                const name = [...(entry.folders ?? []), entry.name].join('/');
+                return (
+                  <li key={entry.id}>
+                    {phase === 'select-save' && fileTotal > 1 && (
+                      <input
+                        type="checkbox"
+                        aria-label={'Save ' + name}
+                        checked={!excluded.has(entry.id)}
+                        onChange={(event) => {
+                          const next = new Set(excluded);
+                          if (event.target.checked) next.delete(entry.id);
+                          else next.add(entry.id);
+                          setExcluded(next);
+                        }}
+                      />
+                    )}
+                    <span className="file-name">{name}</span>
+                    <span className="file-size">{formatBytes(entry.size)}</span>
+                    {index < snapshot.completed && <span className="verified">Verified</span>}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+
+          {phase === 'select-save' && (
+            <div className="save-options">
+              {!selected.length ? (
+                <p>Select at least one file to continue.</p>
+              ) : diskSave ? (
+                <div className="workspace-actions">
+                  <button type="button" className="button" disabled={busy} onClick={() => chooseSave(false)}>
+                    {directorySave ? 'Choose destination folder' : 'Choose save location'}
+                  </button>
+                  {selected.length === 1 && !directorySave && snapshot.resumable && (
+                    <button type="button" className="button secondary" disabled={busy} onClick={() => chooseSave(false, true)}>
+                      Save with checkpoints
+                    </button>
+                  )}
+                </div>
+              ) : selectedSize <= saveCapability.downloadLimit ? (
+                <div>
+                  <button type="button" className="button" disabled={busy} onClick={() => chooseSave(true)}>
+                    Prepare downloads
+                  </button>
+                </div>
+              ) : (
+                <p className="status-banner warning">
+                  This browser cannot save a transfer this large. Ask the sender for a new invitation and open it in desktop Chrome or Edge.
+                </p>
+              )}
+              {selected.length === 1 && !directorySave && diskSave && snapshot.resumable && (
+                <p className="checkpoint-note">
+                  Choose an empty file or your previous partial download. If either tab closes, use a fresh invitation and select the same file here. Keep it until both people see Transfer verified. Checking a large file can take time.
+                </p>
+              )}
+            </div>
+          )}
+
+          {['running', 'complete'].includes(phase ?? '') && (
+            <div className="telemetry-panel">
+              <label className="field-label tabular" htmlFor="transfer-progress">
+                {formatBytes(snapshot.bytes)} of {formatBytes(snapshot.total)}
+              </label>
+              <progress
+                id="transfer-progress"
+                value={snapshot.total ? snapshot.bytes : phase === 'complete' ? 1 : 0}
+                max={Math.max(snapshot.total, 1)}
+                data-elapsed-ms={Math.round(snapshot.elapsedMs)}
+                data-peak-buffered={snapshot.peakBuffered}
+              />
+              <div className="transfer-statistics">
+                <div className="stat-tile">
+                  <span className="stat-label">Files</span>
+                  <span className="stat-value">{snapshot.completed} of {fileTotal} files verified</span>
+                </div>
+                {phase === 'running' && Boolean(snapshot.bytesPerSecond) && (
+                  <div className="stat-tile">
+                    <span className="stat-label">Throughput</span>
+                    <span className="stat-value">{formatBytes(snapshot.bytesPerSecond!)}/s</span>
+                  </div>
+                )}
+                {phase === 'running' && snapshot.etaSeconds !== undefined && (
+                  <div className="stat-tile">
+                    <span className="stat-label">Remaining</span>
+                    <span className="stat-value">{formatDuration(snapshot.etaSeconds)} remaining</span>
+                  </div>
+                )}
+                {phase === 'complete' && (
+                  <div className="stat-tile">
+                    <span className="stat-label">Elapsed</span>
+                    <span className="stat-value">Finished in {formatDuration(snapshot.elapsedMs / 1_000)}</span>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {phase === 'complete' && (
+            <>
+              <p className="verified-banner">SHA-256 matched for every file.</p>
+              <details>
+                <summary>View SHA-256 hashes</summary>
+                <dl className="verification-hashes">
+                  {snapshot.entries.map((entry, index) => (
+                    <div key={entry.id}>
+                      <dt>{[...(entry.folders ?? []), entry.name].join('/')}</dt>
+                      <dd>
+                        <code>{snapshot.hashes[index]}</code>
+                      </dd>
+                    </div>
+                  ))}
+                </dl>
+              </details>
+              {downloads.length > 0 && (
+                <ul className="file-list" aria-label="Verified downloads">
+                  {downloads.map((file) => (
+                    <li key={file.id}>
+                      <span className="file-name">{file.name}</span>
+                      <a href={file.url} download={file.name}>
+                        Download
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </>
+          )}
+
+          {phase === 'running' && (
+            <div className="workspace-actions">
+              <button
+                type="button"
+                className="button secondary"
+                disabled={snapshot.paused && !snapshot.pausedLocally}
+                onClick={() => current.current?.setPaused(!snapshot.pausedLocally)}
+              >
+                {snapshot.pausedLocally ? 'Resume transfer' : 'Pause transfer'}
+              </button>
+              <button type="button" className="button secondary" aria-pressed={keepAwake} onClick={toggleWakeLock}>
+                Keep screen awake
+              </button>
+            </div>
+          )}
+
+          {active && (
+            <div>
+              <button type="button" className="text-button cancel" onClick={() => current.current?.cancel()}>
+                Cancel transfer
+              </button>
+            </div>
+          )}
+
+          {phase === 'failed' && role === 'receiver' && <p>Ask the sender for a fresh invitation. Open it to try again.</p>}
+
+          {!active && (
+            <button type="button" className="button secondary" onClick={() => reset(phase === 'failed' && role === 'sender')}>
+              {phase === 'failed' && role === 'sender' ? 'Retry with selected files' : 'Start over'}
+            </button>
+          )}
+        </div>
+      )}
+
+      {(!snapshot || phase === 'complete') && (
+        <LocalHistory
+          key={phase ?? 'idle'}
+          result={phase === 'complete' ? { bytes: snapshot!.bytes, count: snapshot!.completed } : undefined}
+        />
+      )}
+
+      {message && (
+        <p className="status-banner" role="status">
+          {message}
+        </p>
+      )}
+    </div>
+  );
 }

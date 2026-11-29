@@ -10,10 +10,18 @@ export const metadata: Metadata = {
 };
 
 export default function TransferPage() {
-  return <main className="transfer-shell">
-    <div className="workspace-title"><Link className="wordmark" href="/"><span className="logo-mark" aria-hidden />SendUncut</Link><ThemeSwitch /></div>
-    <section className="transfer-card">
-      <Workspace />
-    </section>
-  </main>;
+  return (
+    <main className="transfer-shell">
+      <div className="transfer-topbar">
+        <Link className="wordmark" href="/">
+          <span className="logo-mark" aria-hidden="true" />
+          SendUncut
+        </Link>
+        <ThemeSwitch />
+      </div>
+      <section className="transfer-card">
+        <Workspace />
+      </section>
+    </main>
+  );
 }

@@ -11,8 +11,19 @@ function subscribe(change: () => void) {
 
 export default function ThemeSwitch() {
   const light = useSyncExternalStore(subscribe, () => document.documentElement.dataset.theme === 'light', () => false);
-  return <button type="button" className="button secondary small" aria-pressed={light} onClick={() => {
-    document.documentElement.dataset.theme = light ? 'dark' : 'light';
-    window.dispatchEvent(new Event(eventName));
-  }} aria-label="Light theme">Light theme</button>;
+  return (
+    <button
+      type="button"
+      className="button secondary small theme-toggle"
+      aria-pressed={light}
+      aria-label="Light theme"
+      onClick={() => {
+        document.documentElement.dataset.theme = light ? 'dark' : 'light';
+        window.dispatchEvent(new Event(eventName));
+      }}
+    >
+      <span className="theme-dot" aria-hidden="true" />
+      <span>{light ? 'Dark mode' : 'Light mode'}</span>
+    </button>
+  );
 }
