@@ -2,10 +2,35 @@
 
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Snapshot, TransferSession as Session } from '@senduncut/transfer-engine';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  Download,
+  File as FileIcon,
+  Files,
+  FolderOpen,
+  HardDriveDownload,
+  Loader2,
+  Monitor,
+  Pause,
+  Play,
+  RotateCcw,
+  ShieldCheck,
+  UploadCloud,
+  X,
+} from 'lucide-react';
+import { Alert } from '@/components/ui/alert';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent } from '@/components/ui/card';
+import { Progress } from '@/components/ui/progress';
+import { cn } from '@/lib/utils';
 import ShareTools from './share-tools';
 import LocalHistory from './local-history';
 
-type Download = { id: number; name: string; url: string };
+type DownloadItem = { id: number; name: string; url: string };
 type SaveModule = typeof import('@senduncut/transfer-engine/save');
 
 const subscribeHash = (notify: () => void) => {
@@ -69,7 +94,7 @@ export default function Workspace() {
   const transferIsActive = useRef(false);
   const [files, setFiles] = useState<File[]>([]);
   const [snapshot, setSnapshot] = useState<Snapshot>();
-  const [downloads, setDownloads] = useState<Download[]>([]);
+  const [downloads, setDownloads] = useState<DownloadItem[]>([]);
   const [role, setRole] = useState<'sender' | 'receiver'>();
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -249,24 +274,35 @@ export default function Workspace() {
     availableStorage < selectedSize * (!directorySave && selected.length === 1 && snapshot?.resumable ? 2 : 1);
 
   return (
-    <div className="workspace">
-      <ol className="phase-stepper" aria-label="Transfer phases">
+    <div className="workspace space-y-6">
+      <ol className="grid grid-cols-2 gap-2 sm:grid-cols-4" aria-label="Transfer phases">
         {phaseSteps.map((step, index) => {
           const isComplete = phase === 'complete' || index < activeStep;
           const isCurrent = !isComplete && index === activeStep;
           const stepLabel = index === 0 && isInvitation && !snapshot ? 'Join' : step.label;
-          const stepClass = [
-            'phase-step',
-            isComplete && !isErrorTerminal ? 'is-done' : '',
-            isCurrent && !isErrorTerminal ? 'is-active' : '',
-            index === activeStep && isErrorTerminal ? 'is-failed' : '',
-          ]
-            .filter(Boolean)
-            .join(' ');
           return (
-            <li key={step.id} className={stepClass} aria-current={isCurrent ? 'step' : undefined}>
-              <span className="phase-step-num" aria-hidden="true">
-                {isComplete && !isErrorTerminal ? '✓' : index + 1}
+            <li
+              key={step.id}
+              aria-current={isCurrent ? 'step' : undefined}
+              className={cn(
+                'flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-medium transition-colors',
+                isComplete && !isErrorTerminal && 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+                isCurrent && !isErrorTerminal && 'border-primary/50 bg-primary/15 text-foreground shadow-xs',
+                index === activeStep && isErrorTerminal && 'border-red-500/40 bg-red-500/10 text-red-800 dark:text-red-300',
+                !isComplete && !isCurrent && !(index === activeStep && isErrorTerminal) && 'border-border/70 bg-background/40 text-muted-foreground'
+              )}
+            >
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'inline-flex size-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold',
+                  isComplete && !isErrorTerminal && 'bg-emerald-500/20 text-emerald-600 dark:text-emerald-300',
+                  isCurrent && !isErrorTerminal && 'bg-primary text-primary-foreground',
+                  index === activeStep && isErrorTerminal && 'bg-red-500/20 text-red-600 dark:text-red-300',
+                  !isComplete && !isCurrent && !(index === activeStep && isErrorTerminal) && 'bg-secondary text-muted-foreground'
+                )}
+              >
+                {isComplete && !isErrorTerminal ? <Check className="size-3" /> : index + 1}
               </span>
               <span>{stepLabel}</span>
             </li>
@@ -275,23 +311,36 @@ export default function Workspace() {
       </ol>
 
       {!snapshot && (
-        <div className="phase-panel" key={isInvitation && role !== 'sender' ? 'invite' : 'compose'}>
+        <div className="phase-panel space-y-5" key={isInvitation && role !== 'sender' ? 'invite' : 'compose'}>
           {isInvitation && role !== 'sender' ? (
-            <>
-              <h1>Receive original files</h1>
-              <p>Join when the sender is online. Compare the verification code with them before accepting any files.</p>
-              <button type="button" className="button" disabled={busy} onClick={() => start('receiver')}>
+            <div className="space-y-4">
+              <div className="space-y-1.5">
+                <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Receive original files</h1>
+                <p className="text-sm text-muted-foreground sm:text-base">
+                  Join when the sender is online. Compare the verification code with them before accepting any files.
+                </p>
+              </div>
+              <Button size="lg" disabled={busy} onClick={() => start('receiver')}>
+                {busy && <Loader2 className="animate-spin" />}
                 Join transfer
-              </button>
-            </>
+              </Button>
+            </div>
           ) : (
-            <>
-              <h1>Send original files</h1>
-              <p>
-                Keep both tabs open until the transfer finishes. After a refresh, create a new invitation. A recipient using checkpoint saving can continue a single file from its last saved checkpoint.
-              </p>
+            <div className="space-y-5">
+              <div className="space-y-1.5">
+                <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Send original files</h1>
+                <p className="text-sm text-muted-foreground leading-relaxed">
+                  Keep both tabs open until the transfer finishes. After a refresh, create a new invitation. A recipient using checkpoint saving can continue a single file from its last saved checkpoint.
+                </p>
+              </div>
+
               <div
-                className={'drop-target' + (dragging ? ' dragging' : '')}
+                className={cn(
+                  'rounded-xl border-2 border-dashed p-5 text-center transition-colors sm:p-6',
+                  dragging
+                    ? 'border-primary bg-primary/10'
+                    : 'border-border bg-background/50 hover:border-ring/50'
+                )}
                 onDragOver={(event) => {
                   event.preventDefault();
                   setDragging(true);
@@ -305,27 +354,38 @@ export default function Workspace() {
                   if (!busy) addFiles(event.dataTransfer.files);
                 }}
               >
-                <div className="drop-grid">
-                  <div className="drop-picker-box">
-                    <label htmlFor="source-files">Choose files</label>
+                <div className="mx-auto mb-3 flex size-10 items-center justify-center rounded-full border border-border bg-secondary text-accent-foreground">
+                  <UploadCloud className="size-5" />
+                </div>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="rounded-lg border border-border bg-card/80 p-3.5 text-left">
+                    <label htmlFor="source-files" className="mb-1.5 flex items-center gap-2 text-sm font-medium text-foreground cursor-pointer">
+                      <Files className="size-4 text-accent-foreground" />
+                      Choose files
+                    </label>
                     <input
                       id="source-files"
                       type="file"
                       multiple
                       disabled={busy}
+                      className="block w-full text-xs text-muted-foreground file:mr-3 file:rounded-md file:border file:border-border file:bg-secondary file:px-2.5 file:py-1.5 file:text-xs file:font-medium file:text-foreground hover:file:bg-secondary/80 cursor-pointer"
                       onChange={(event) => {
                         if (event.target.files) addFiles(event.target.files);
                         event.target.value = '';
                       }}
                     />
                   </div>
-                  <div className="drop-picker-box">
-                    <label htmlFor="source-folder">Choose folder</label>
+                  <div className="rounded-lg border border-border bg-card/80 p-3.5 text-left">
+                    <label htmlFor="source-folder" className="mb-1.5 flex items-center gap-2 text-sm font-medium text-foreground cursor-pointer">
+                      <FolderOpen className="size-4 text-accent-foreground" />
+                      Choose folder
+                    </label>
                     <input
                       id="source-folder"
                       type="file"
                       multiple
                       disabled={busy}
+                      className="block w-full text-xs text-muted-foreground file:mr-3 file:rounded-md file:border file:border-border file:bg-secondary file:px-2.5 file:py-1.5 file:text-xs file:font-medium file:text-foreground hover:file:bg-secondary/80 cursor-pointer"
                       ref={(input) => input?.setAttribute('webkitdirectory', '')}
                       onChange={(event) => {
                         if (event.target.files) addFiles(event.target.files);
@@ -334,118 +394,159 @@ export default function Workspace() {
                     />
                   </div>
                 </div>
-                <p>Or drag files anywhere into this box.</p>
+                <p className="mt-3 text-xs text-muted-foreground">Or drag files anywhere into this box.</p>
               </div>
+
               {files.length > 0 && (
-                <>
-                  <div className="file-summary tabular">
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between rounded-lg border border-border bg-secondary/50 px-3.5 py-2.5 text-sm font-medium tabular-nums">
                     <span>
                       {files.length} {files.length === 1 ? 'file' : 'files'} ready
                     </span>
-                    <span className="file-size">{formatBytes(total)}</span>
+                    <Badge variant="secondary" className="font-mono">
+                      {formatBytes(total)}
+                    </Badge>
                   </div>
-                  <ul className="file-list" aria-label="Selected files">
+                  <ul className="max-h-60 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-background/50" aria-label="Selected files">
                     {files.map((file, index) => (
-                      <li key={file.name + '-' + index}>
-                        <span className="file-name">{file.webkitRelativePath || file.name}</span>
-                        <span className="file-size">{formatBytes(file.size)}</span>
-                        <button
-                          type="button"
-                          className="text-button"
-                          aria-label={'Remove ' + file.name}
-                          disabled={busy}
-                          onClick={() => setFiles(files.filter((_, position) => position !== index))}
-                        >
-                          Remove
-                        </button>
+                      <li key={file.name + '-' + index} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                          <span className="truncate font-medium">{file.webkitRelativePath || file.name}</span>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className="font-mono text-xs text-muted-foreground tabular-nums">{formatBytes(file.size)}</span>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            aria-label={'Remove ' + file.name}
+                            disabled={busy}
+                            onClick={() => setFiles(files.filter((_, position) => position !== index))}
+                          >
+                            <X className="size-3.5" />
+                            <span className="sr-only sm:not-sr-only">Remove</span>
+                          </Button>
+                        </div>
                       </li>
                     ))}
                   </ul>
-                </>
+                </div>
               )}
-              <button type="button" className="button" disabled={!files.length || busy} onClick={() => start('sender')}>
+
+              <Button size="lg" disabled={!files.length || busy} onClick={() => start('sender')}>
+                {busy && <Loader2 className="animate-spin" />}
                 Create invitation
-              </button>
-            </>
+              </Button>
+            </div>
           )}
         </div>
       )}
 
       {snapshot && (
-        <div className="phase-panel" key={phase}>
-          <div className="workspace-title">
-            <h1>{snapshot.phase === 'running' && snapshot.paused ? 'Transfer paused' : initialPhase[snapshot.phase]}</h1>
-            {snapshot.path === 'direct' && <span className="path-tag">Direct connection</span>}
+        <div className="phase-panel space-y-5" key={phase}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">
+              {snapshot.phase === 'running' && snapshot.paused ? 'Transfer paused' : initialPhase[snapshot.phase]}
+            </h1>
+            {snapshot.path === 'direct' && (
+              <Badge variant="success">
+                <CheckCircle2 className="size-3" />
+                Direct connection
+              </Badge>
+            )}
           </div>
 
           {snapshot.message && (
-            <p className="status-banner alert" role="alert">
-              {snapshot.message}
-            </p>
+            <Alert variant="destructive" role="alert">
+              <AlertCircle />
+              <span>{snapshot.message}</span>
+            </Alert>
           )}
 
           {active && snapshot.connection && (
-            <p className="status-banner warning" role="status">
-              {snapshot.connection === 'reconnecting'
-                ? 'Trying to restore the direct connection.'
-                : 'Reconnecting to the invitation service.'}
-            </p>
+            <Alert variant="warning" role="status">
+              <AlertTriangle />
+              <span>
+                {snapshot.connection === 'reconnecting'
+                  ? 'Trying to restore the direct connection.'
+                  : 'Reconnecting to the invitation service.'}
+              </span>
+            </Alert>
           )}
 
           {canShare && snapshot.invite && <ShareTools invite={snapshot.invite} expiresAt={snapshot.expiresAt} />}
 
           {phase === 'approval' && (
-            <button type="button" className="button" onClick={() => current.current?.approve()}>
+            <Button size="lg" onClick={() => current.current?.approve()}>
+              <ShieldCheck />
               Approve recipient
-            </button>
+            </Button>
           )}
 
           {phase === 'compare' && (
-            <div className="verify-box">
-              <p>Compare this code with the other person over a channel you already trust. Continue only when every group matches.</p>
-              <output className="verify-code" aria-label="Peer verification code">
-                {snapshot.code}
-              </output>
-              <div>
-                <button type="button" className="button" disabled={snapshot.approvedLocally} onClick={() => current.current?.compare()}>
-                  Codes match
-                </button>
-              </div>
-              {snapshot.approvedLocally && (
-                <p className="checkpoint-note" role="status">
-                  Waiting for the other person to finish verification or choose a destination.
+            <Card className="border-primary/35 bg-primary/8">
+              <CardContent className="space-y-4 p-5">
+                <div className="flex items-center gap-2 text-sm font-medium text-accent-foreground">
+                  <ShieldCheck className="size-4" />
+                  <span>Peer identity verification</span>
+                </div>
+                <p className="text-sm text-muted-foreground">
+                  Compare this code with the other person over a channel you already trust. Continue only when every group matches.
                 </p>
-              )}
-            </div>
+                <output
+                  className="block rounded-lg border border-border bg-background px-4 py-3 text-center font-mono text-xl font-bold tracking-[0.2em] text-foreground tabular-nums sm:text-2xl"
+                  aria-label="Peer verification code"
+                >
+                  {snapshot.code}
+                </output>
+                <div className="flex flex-wrap items-center gap-3">
+                  <Button size="lg" disabled={snapshot.approvedLocally} onClick={() => current.current?.compare()}>
+                    <Check />
+                    Codes match
+                  </Button>
+                  {snapshot.approvedLocally && (
+                    <p className="text-xs text-muted-foreground" role="status">
+                      Waiting for the other person to finish verification or choose a destination.
+                    </p>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
           )}
 
           {fileTotal > 0 && ['select-save', 'running', 'complete'].includes(phase ?? '') && (
-            <ul className="file-list" aria-label="Transfer files">
+            <ul className="max-h-64 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-background/50" aria-label="Transfer files">
               {snapshot.entries.map((entry, index) => {
                 const name = [...(entry.folders ?? []), entry.name].join('/');
                 return (
-                  <li key={entry.id}>
-                    {phase === 'select-save' && fileTotal > 1 && (
-                      <input
-                        type="checkbox"
-                        aria-label={'Save ' + name}
-                        checked={!excluded.has(entry.id)}
-                        onChange={(event) => {
-                          const next = new Set(excluded);
-                          if (event.target.checked) next.delete(entry.id);
-                          else next.add(entry.id);
-                          setExcluded(next);
-                        }}
-                      />
-                    )}
-                    <span className="file-name">{name}</span>
-                    <span className="file-size">{formatBytes(entry.size)}</span>
-                    {index < snapshot.completed && <span className="verified">Verified</span>}
-                    {phase === 'running' && index === snapshot.completed && (
-                      <span className="file-active tabular">
-                        {entry.size ? Math.min(100, Math.floor((currentFileBytes * 100) / entry.size)) + '%' : 'Active'}
-                      </span>
-                    )}
+                  <li key={entry.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {phase === 'select-save' && fileTotal > 1 && (
+                        <input
+                          type="checkbox"
+                          aria-label={'Save ' + name}
+                          checked={!excluded.has(entry.id)}
+                          className="size-4 rounded border-input accent-primary cursor-pointer"
+                          onChange={(event) => {
+                            const next = new Set(excluded);
+                            if (event.target.checked) next.delete(entry.id);
+                            else next.add(entry.id);
+                            setExcluded(next);
+                          }}
+                        />
+                      )}
+                      <FileIcon className="size-4 shrink-0 text-muted-foreground" />
+                      <span className="truncate font-medium">{name}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="font-mono text-xs text-muted-foreground tabular-nums">{formatBytes(entry.size)}</span>
+                      {index < snapshot.completed && <Badge variant="success">Verified</Badge>}
+                      {phase === 'running' && index === snapshot.completed && (
+                        <Badge className="font-mono tabular-nums">
+                          {entry.size ? Math.min(100, Math.floor((currentFileBytes * 100) / entry.size)) + '%' : 'Active'}
+                        </Badge>
+                      )}
+                    </div>
                   </li>
                 );
               })}
@@ -453,144 +554,174 @@ export default function Workspace() {
           )}
 
           {phase === 'select-save' && (
-            <div className="save-options">
+            <div className="space-y-3">
               {!selected.length ? (
-                <p>Select at least one file to continue.</p>
+                <p className="text-sm text-muted-foreground">Select at least one file to continue.</p>
               ) : diskSave ? (
-                <div className="workspace-actions">
-                  <button type="button" className="button" disabled={busy} onClick={() => chooseSave(false)}>
+                <div className="flex flex-wrap gap-3">
+                  <Button size="lg" disabled={busy} onClick={() => chooseSave(false)}>
+                    <HardDriveDownload />
                     {directorySave ? 'Choose destination folder' : 'Choose save location'}
-                  </button>
+                  </Button>
                   {selected.length === 1 && !directorySave && snapshot.resumable && (
-                    <button type="button" className="button secondary" disabled={busy} onClick={() => chooseSave(false, true)}>
+                    <Button size="lg" variant="secondary" disabled={busy} onClick={() => chooseSave(false, true)}>
                       Save with checkpoints
-                    </button>
+                    </Button>
                   )}
                 </div>
               ) : selectedSize <= saveCapability.downloadLimit ? (
-                <div>
-                  <button type="button" className="button" disabled={busy} onClick={() => chooseSave(true)}>
-                    Prepare downloads
-                  </button>
-                </div>
+                <Button size="lg" disabled={busy} onClick={() => chooseSave(true)}>
+                  <Download />
+                  Prepare downloads
+                </Button>
               ) : (
-                <p className="status-banner warning">
-                  This browser cannot save a transfer this large. Ask the sender for a new invitation and open it in desktop Chrome or Edge.
-                </p>
+                <Alert variant="warning">
+                  <AlertTriangle />
+                  <span>
+                    This browser cannot save a transfer this large. Ask the sender for a new invitation and open it in desktop Chrome or Edge.
+                  </span>
+                </Alert>
               )}
               {selected.length === 1 && !directorySave && diskSave && snapshot.resumable && (
-                <p className="checkpoint-note">
+                <p className="text-xs text-muted-foreground leading-relaxed">
                   Choose an empty file or your previous partial download. If either tab closes, use a fresh invitation and select the same file here. Keep it until both people see Transfer verified. Checking a large file can take time.
                 </p>
               )}
               {storageWarning && availableStorage !== undefined && (
-                <p className="status-banner warning" role="status">
-                  Your browser reports about {formatBytes(availableStorage)} of available storage. Saving this transfer—especially with checkpoints—can temporarily need extra free space on the destination drive.
-                </p>
+                <Alert variant="warning" role="status">
+                  <AlertTriangle />
+                  <span>
+                    Your browser reports about {formatBytes(availableStorage)} of available storage. Saving this transfer—especially with checkpoints—can temporarily need extra free space on the destination drive.
+                  </span>
+                </Alert>
               )}
             </div>
           )}
 
           {['running', 'complete'].includes(phase ?? '') && (
-            <div className="telemetry-panel">
-              <label className="field-label tabular" htmlFor="transfer-progress">
-                {formatBytes(snapshot.bytes)} of {formatBytes(snapshot.total)}
-              </label>
-              <progress
-                id="transfer-progress"
-                value={snapshot.total ? snapshot.bytes : phase === 'complete' ? 1 : 0}
-                max={Math.max(snapshot.total, 1)}
-                data-elapsed-ms={Math.round(snapshot.elapsedMs)}
-                data-peak-buffered={snapshot.peakBuffered}
-              />
-              <div className="transfer-statistics">
-                <div className="stat-tile">
-                  <span className="stat-label">Files</span>
-                  <span className="stat-value">{snapshot.completed} of {fileTotal} files verified</span>
+            <Card className="border-border/90 bg-background/50">
+              <CardContent className="space-y-4 p-5">
+                <div className="flex items-center justify-between gap-2 text-sm font-medium tabular-nums">
+                  <label htmlFor="transfer-progress">
+                    {formatBytes(snapshot.bytes)} of {formatBytes(snapshot.total)}
+                  </label>
+                  <span className="font-mono text-xs text-muted-foreground">
+                    {snapshot.total ? Math.min(100, Math.round((snapshot.bytes * 100) / snapshot.total)) : phase === 'complete' ? 100 : 0}%
+                  </span>
                 </div>
-                {phase === 'running' && Boolean(snapshot.bytesPerSecond) && (
-                  <div className="stat-tile">
-                    <span className="stat-label">Throughput</span>
-                    <span className="stat-value">{formatBytes(snapshot.bytesPerSecond!)}/s</span>
+                <Progress
+                  id="transfer-progress"
+                  value={snapshot.total ? snapshot.bytes : phase === 'complete' ? 1 : 0}
+                  max={Math.max(snapshot.total, 1)}
+                  data-elapsed-ms={Math.round(snapshot.elapsedMs)}
+                  data-peak-buffered={snapshot.peakBuffered}
+                />
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="rounded-lg border border-border bg-card/80 px-3.5 py-2.5">
+                    <span className="block text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Files</span>
+                    <span className="mt-0.5 block text-sm font-semibold tabular-nums">
+                      {snapshot.completed} of {fileTotal} files verified
+                    </span>
                   </div>
-                )}
-                {phase === 'running' && snapshot.etaSeconds !== undefined && (
-                  <div className="stat-tile">
-                    <span className="stat-label">Remaining</span>
-                    <span className="stat-value">{formatDuration(snapshot.etaSeconds)} remaining</span>
-                  </div>
-                )}
-                {phase === 'complete' && (
-                  <div className="stat-tile">
-                    <span className="stat-label">Elapsed</span>
-                    <span className="stat-value">Finished in {formatDuration(snapshot.elapsedMs / 1_000)}</span>
-                  </div>
-                )}
-              </div>
-            </div>
+                  {phase === 'running' && Boolean(snapshot.bytesPerSecond) && (
+                    <div className="rounded-lg border border-border bg-card/80 px-3.5 py-2.5">
+                      <span className="block text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Throughput</span>
+                      <span className="mt-0.5 block text-sm font-semibold tabular-nums">{formatBytes(snapshot.bytesPerSecond!)}/s</span>
+                    </div>
+                  )}
+                  {phase === 'running' && snapshot.etaSeconds !== undefined && (
+                    <div className="rounded-lg border border-border bg-card/80 px-3.5 py-2.5">
+                      <span className="block text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Remaining</span>
+                      <span className="mt-0.5 block text-sm font-semibold tabular-nums">{formatDuration(snapshot.etaSeconds)} remaining</span>
+                    </div>
+                  )}
+                  {phase === 'complete' && (
+                    <div className="rounded-lg border border-border bg-card/80 px-3.5 py-2.5">
+                      <span className="block text-[11px] font-medium uppercase tracking-wider text-muted-foreground">Elapsed</span>
+                      <span className="mt-0.5 block text-sm font-semibold tabular-nums">
+                        Finished in {formatDuration(snapshot.elapsedMs / 1_000)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
           )}
 
           {phase === 'complete' && (
-            <>
-              <p className="verified-banner">SHA-256 matched for every file.</p>
-              <details>
-                <summary>View SHA-256 hashes</summary>
-                <dl className="verification-hashes">
+            <div className="space-y-4">
+              <Alert variant="success">
+                <CheckCircle2 />
+                <span className="font-medium">SHA-256 matched for every file.</span>
+              </Alert>
+              <details className="rounded-lg border border-border bg-background/50 p-4">
+                <summary className="cursor-pointer text-sm font-semibold text-foreground">View SHA-256 hashes</summary>
+                <dl className="verification-hashes mt-3 space-y-2.5">
                   {snapshot.entries.map((entry, index) => (
-                    <div key={entry.id}>
-                      <dt>{[...(entry.folders ?? []), entry.name].join('/')}</dt>
-                      <dd>
-                        <code>{snapshot.hashes[index]}</code>
+                    <div key={entry.id} className="space-y-0.5 rounded-md border border-border/60 bg-card/60 p-2.5">
+                      <dt className="text-xs font-medium text-muted-foreground">{[...(entry.folders ?? []), entry.name].join('/')}</dt>
+                      <dd className="m-0">
+                        <code className="break-all font-mono text-xs text-foreground">{snapshot.hashes[index]}</code>
                       </dd>
                     </div>
                   ))}
                 </dl>
               </details>
               {downloads.length > 0 && (
-                <ul className="file-list" aria-label="Verified downloads">
+                <ul className="divide-y divide-border/70 rounded-lg border border-border bg-background/50" aria-label="Verified downloads">
                   {downloads.map((file) => (
-                    <li key={file.id}>
-                      <span className="file-name">{file.name}</span>
-                      <a href={file.url} download={file.name}>
+                    <li key={file.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
+                      <span className="truncate font-medium">{file.name}</span>
+                      <a
+                        href={file.url}
+                        download={file.name}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent-foreground hover:underline"
+                      >
+                        <Download className="size-3.5" />
                         Download
                       </a>
                     </li>
                   ))}
                 </ul>
               )}
-            </>
+            </div>
           )}
 
           {phase === 'running' && (
-            <div className="workspace-actions">
-              <button
-                type="button"
-                className="button secondary"
+            <div className="flex flex-wrap gap-3">
+              <Button
+                variant="secondary"
                 disabled={snapshot.paused && !snapshot.pausedLocally}
                 onClick={() => current.current?.setPaused(!snapshot.pausedLocally)}
               >
+                {snapshot.pausedLocally ? <Play /> : <Pause />}
                 {snapshot.pausedLocally ? 'Resume transfer' : 'Pause transfer'}
-              </button>
-              <button type="button" className="button secondary" aria-pressed={keepAwake} onClick={toggleWakeLock}>
+              </Button>
+              <Button variant={keepAwake ? 'default' : 'outline'} aria-pressed={keepAwake} onClick={toggleWakeLock}>
+                <Monitor />
                 Keep screen awake
-              </button>
+              </Button>
             </div>
           )}
 
           {active && (
             <div>
-              <button type="button" className="text-button cancel" onClick={() => current.current?.cancel()}>
+              <Button variant="destructive" size="sm" onClick={() => current.current?.cancel()}>
+                <X />
                 Cancel transfer
-              </button>
+              </Button>
             </div>
           )}
 
-          {phase === 'failed' && role === 'receiver' && <p>Ask the sender for a fresh invitation. Open it to try again.</p>}
+          {phase === 'failed' && role === 'receiver' && (
+            <p className="text-sm text-muted-foreground">Ask the sender for a fresh invitation. Open it to try again.</p>
+          )}
 
           {!active && (
-            <button type="button" className="button secondary" onClick={() => reset(phase === 'failed' && role === 'sender')}>
+            <Button variant="secondary" onClick={() => reset(phase === 'failed' && role === 'sender')}>
+              <RotateCcw />
               {phase === 'failed' && role === 'sender' ? 'Retry with selected files' : 'Start over'}
-            </button>
+            </Button>
           )}
         </div>
       )}
@@ -603,9 +734,10 @@ export default function Workspace() {
       )}
 
       {message && (
-        <p className="status-banner" role="status">
-          {message}
-        </p>
+        <Alert role="status">
+          <AlertCircle />
+          <span>{message}</span>
+        </Alert>
       )}
     </div>
   );

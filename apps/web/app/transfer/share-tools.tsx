@@ -1,9 +1,16 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { Check, Copy, QrCode, Share2 } from 'lucide-react';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 
 export default function ShareTools({ invite, expiresAt }: { invite: string; expiresAt?: number }) {
   const [showQr, setShowQr] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [message, setMessage] = useState('');
   const canvas = useRef<HTMLCanvasElement>(null);
 
@@ -25,7 +32,9 @@ export default function ShareTools({ invite, expiresAt }: { invite: string; expi
   async function copy() {
     try {
       await navigator.clipboard.writeText(invite);
+      setCopied(true);
       setMessage('Invitation copied.');
+      setTimeout(() => setCopied(false), 2000);
     } catch {
       setMessage('Select the invitation link to copy it.');
     }
@@ -43,33 +52,58 @@ export default function ShareTools({ invite, expiresAt }: { invite: string; expi
   }
 
   return (
-    <div className="share-card">
-      <p>Send this private link to one recipient and keep this tab open.</p>
-      <label className="field-label" htmlFor="invitation">Private invitation link</label>
-      <input
-        id="invitation"
-        className="link-field mono"
-        value={invite}
-        readOnly
-        onFocus={(event) => event.target.select()}
-      />
-      <div className="workspace-actions">
-        <button type="button" className="button" onClick={copy}>Copy invitation</button>
-        <button type="button" className="button secondary" onClick={share}>Share</button>
-        <button type="button" className="button secondary" aria-expanded={showQr} onClick={() => setShowQr(!showQr)}>
-          {showQr ? 'Hide QR code' : 'Show QR code'}
-        </button>
-      </div>
-      {showQr && <canvas ref={canvas} className="invite-qr" role="img" aria-label="QR code for the private invitation" />}
-      {expiresAt && (
-        <p className="checkpoint-note">
-          Invitation expires at{' '}
-          <time dateTime={new Date(expiresAt).toISOString()}>
-            {new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(expiresAt)}
-          </time>.
-        </p>
-      )}
-      {message && <p className="status-banner" role="status">{message}</p>}
-    </div>
+    <Card className="border-border/90 bg-background/50">
+      <CardContent className="space-y-4 p-5">
+        <p className="text-sm text-muted-foreground">Send this private link to one recipient and keep this tab open.</p>
+        <div className="space-y-2">
+          <Label htmlFor="invitation">Private invitation link</Label>
+          <Input
+            id="invitation"
+            className="font-mono text-xs"
+            value={invite}
+            readOnly
+            onFocus={(event) => event.target.select()}
+          />
+        </div>
+        <div className="flex flex-wrap gap-2.5">
+          <Button onClick={copy}>
+            {copied ? <Check /> : <Copy />}
+            Copy invitation
+          </Button>
+          <Button variant="secondary" onClick={share}>
+            <Share2 />
+            Share
+          </Button>
+          <Button variant="outline" aria-expanded={showQr} onClick={() => setShowQr(!showQr)}>
+            <QrCode />
+            {showQr ? 'Hide QR code' : 'Show QR code'}
+          </Button>
+        </div>
+        {showQr && (
+          <div className="flex justify-start pt-1">
+            <canvas
+              ref={canvas}
+              className="rounded-xl border border-border bg-white p-2.5 shadow-sm"
+              role="img"
+              aria-label="QR code for the private invitation"
+            />
+          </div>
+        )}
+        {expiresAt && (
+          <p className="text-xs text-muted-foreground">
+            Invitation expires at{' '}
+            <time dateTime={new Date(expiresAt).toISOString()}>
+              {new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' }).format(expiresAt)}
+            </time>
+            .
+          </p>
+        )}
+        {message && (
+          <Alert role="status">
+            <span>{message}</span>
+          </Alert>
+        )}
+      </CardContent>
+    </Card>
   );
 }

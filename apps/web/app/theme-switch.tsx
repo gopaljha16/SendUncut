@@ -1,6 +1,8 @@
 'use client';
 
 import { useEffect, useSyncExternalStore } from 'react';
+import { Moon, Sun } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 
 const eventName = 'senduncut-theme-change';
 const storageKey = 'senduncut:theme';
@@ -34,9 +36,10 @@ export default function ThemeSwitch() {
   }, []);
 
   return (
-    <button
+    <Button
       type="button"
-      className="button secondary small theme-toggle"
+      variant="outline"
+      size="sm"
       aria-pressed={light}
       aria-label="Light theme"
       onClick={() => {
@@ -48,8 +51,8 @@ export default function ThemeSwitch() {
         window.dispatchEvent(new Event(eventName));
       }}
     >
-      <span className="theme-dot" aria-hidden="true" />
+      {light ? <Moon className="size-3.5 text-indigo-500" /> : <Sun className="size-3.5 text-indigo-300" />}
       <span>{light ? 'Dark mode' : 'Light mode'}</span>
-    </button>
+    </Button>
   );
 }

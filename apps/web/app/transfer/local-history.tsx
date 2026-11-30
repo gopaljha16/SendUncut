@@ -1,6 +1,9 @@
 'use client';
 
 import { useState, useSyncExternalStore } from 'react';
+import { History, Trash2 } from 'lucide-react';
+import { Alert } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 
 type Summary = { date: number; count: number; bytes: number };
 const key = 'senduncut:history:v1';
@@ -74,35 +77,41 @@ export default function LocalHistory({ result }: { result?: Omit<Summary, 'date'
 
   if (!result && !records.length && !message) return null;
   return (
-    <section aria-label="Local transfer history" className="transfer-history">
+    <section aria-label="Local transfer history" className="space-y-3 border-t border-border pt-5">
       {result && !added && (
-        <button type="button" className="button secondary" onClick={save}>
+        <Button variant="secondary" onClick={save}>
+          <History />
           Save local summary
-        </button>
+        </Button>
       )}
       {records.length > 0 && (
-        <details>
-          <summary>Local transfer history</summary>
-          <ul className="file-list">
+        <details className="rounded-lg border border-border bg-background/50 p-4">
+          <summary className="cursor-pointer text-sm font-semibold text-foreground">Local transfer history</summary>
+          <ul className="mt-3 divide-y divide-border/70">
             {records.map((record, index) => (
-              <li key={record.date + '-' + index}>
-                <time dateTime={new Date(record.date).toISOString()}>{new Date(record.date).toLocaleString()}</time>
-                <span className="file-size">
-                  {record.count} {record.count === 1 ? 'file' : 'files'}
-                </span>
-                <span className="file-size">{record.bytes.toLocaleString()} bytes</span>
+              <li key={record.date + '-' + index} className="flex flex-wrap items-center justify-between gap-2 py-2.5 text-sm">
+                <time className="text-muted-foreground" dateTime={new Date(record.date).toISOString()}>
+                  {new Date(record.date).toLocaleString()}
+                </time>
+                <div className="flex items-center gap-3 tabular-nums text-xs text-muted-foreground">
+                  <span>
+                    {record.count} {record.count === 1 ? 'file' : 'files'}
+                  </span>
+                  <span className="font-mono text-foreground">{record.bytes.toLocaleString()} bytes</span>
+                </div>
               </li>
             ))}
           </ul>
-          <button type="button" className="text-button" onClick={clear}>
+          <Button variant="ghost" size="sm" className="mt-2 text-muted-foreground" onClick={clear}>
+            <Trash2 />
             Clear local history
-          </button>
+          </Button>
         </details>
       )}
       {message && (
-        <p className="status-banner" role="status">
-          {message}
-        </p>
+        <Alert role="status">
+          <span>{message}</span>
+        </Alert>
       )}
     </section>
   );
