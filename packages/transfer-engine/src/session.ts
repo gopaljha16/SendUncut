@@ -90,21 +90,43 @@ async function comparisonCode(peer: RTCPeerConnection, role: Role, credentials: 
 function gather(peer: RTCPeerConnection) {
   if (peer.iceGatheringState === 'complete') return Promise.resolve();
   return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => finish(new Error('Timed out gathering connection candidates.')), 18_000);
+    let hasCandidate = false;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = setTimeout(() => {
+      if (hasCandidate || /\ba=candidate:/m.test(peer.localDescription?.sdp ?? '')) finish();
+      else finish(new Error('Timed out gathering connection candidates.'));
+    }, 18_000);
     function finish(error?: Error) {
-      clearTimeout(timer);
+      clearTimeout(deadline);
+      clearTimeout(settleTimer);
       peer.removeEventListener('icegatheringstatechange', check);
+      peer.removeEventListener('icecandidate', onCandidate);
       if (error) reject(error);
       else resolve();
     }
     function check() { if (peer.iceGatheringState === 'complete') finish(); }
+    function onCandidate(event: RTCPeerConnectionIceEvent) {
+      if (!event.candidate) return finish();
+      hasCandidate = true;
+      const isReflexive = event.candidate.type === 'srflx' || /\btyp srflx\b/.test(event.candidate.candidate);
+      clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => finish(), isReflexive ? 600 : 2_000);
+    }
     peer.addEventListener('icegatheringstatechange', check);
+    peer.addEventListener('icecandidate', onCandidate);
   });
 }
 
-function waitForDrain(channel: RTCDataChannel, signal: AbortSignal) {
+function waitForDrain(channel: RTCDataChannel, signal: AbortSignal, isPaused: () => boolean) {
   return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => fail('The network stopped accepting data.'), 30_000);
+    let timer: ReturnType<typeof setTimeout>;
+    function schedule() {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (isPaused()) schedule();
+        else fail('The network stopped accepting data.');
+      }, 60_000);
+    }
     function clear() {
       clearTimeout(timer);
       channel.removeEventListener('bufferedamountlow', drained);
@@ -119,6 +141,7 @@ function waitForDrain(channel: RTCDataChannel, signal: AbortSignal) {
     signal.addEventListener('abort', disconnected, { once: true });
     if (signal.aborted || channel.readyState !== 'open') disconnected();
     else if (channel.bufferedAmount <= channel.bufferedAmountLowThreshold) drained();
+    else schedule();
   });
 }
 
@@ -297,13 +320,19 @@ export class TransferSession {
     }, 1_500);
   }
 
-  private async restartIce() {
+  private async sendOffer(iceRestart: boolean) {
     const peer = this.peer;
-    if (!peer || this.role !== 'sender' || !this.iceDeadline || !this.signalReady ||
-        peer.signalingState !== 'stable' || peer.connectionState === 'connected') return;
-    await peer.setLocalDescription(await peer.createOffer({ iceRestart: true }));
+    if (!peer || this.role !== 'sender' || !this.signalReady || peer.connectionState === 'connected') return;
+    if (peer.signalingState === 'have-local-offer') await peer.setLocalDescription({ type: 'rollback' });
+    if (peer.signalingState !== 'stable') return;
+    await peer.setLocalDescription(await peer.createOffer({ iceRestart }));
     await gather(peer);
     if (!this.finished) this.sendSignal({ type: 'OFFER', description: peer.localDescription });
+  }
+
+  private async restartIce() {
+    if (!this.iceDeadline) return;
+    await this.sendOffer(true);
   }
 
   private async handleSignal(message: Signal, reconnect: boolean) {
@@ -322,17 +351,18 @@ export class TransferSession {
         break;
       case 'PEER_READY':
         if (this.dataOpened) await this.restartIce();
-        else if (this.role === 'sender' && ['waiting', 'approval'].includes(this.snapshot.phase)) this.update({ phase: 'approval', connection: undefined });
+        else if (this.role === 'sender' && this.snapshot.phase === 'connecting' && this.connectionTimer) {
+          await this.sendOffer(Boolean(peer.localDescription));
+        } else if (this.role === 'sender' && ['waiting', 'approval'].includes(this.snapshot.phase)) {
+          this.update({ phase: 'approval', connection: undefined });
+        }
         break;
       case 'APPROVE':
         if (this.dataOpened) break;
         this.update({ phase: 'connecting' });
+        clearTimeout(this.connectionTimer);
         this.connectionTimer = setTimeout(() => this.fail('These networks could not connect directly. Try a mobile hotspot and create a new invitation.'), 45_000);
-        if (this.role === 'sender') {
-          await peer.setLocalDescription(await peer.createOffer());
-          await gather(peer);
-          if (!this.finished) this.sendSignal({ type: 'OFFER', description: peer.localDescription });
-        }
+        if (this.role === 'sender') await this.sendOffer(false);
         break;
       case 'OFFER':
         if (this.role !== 'receiver' || !message.description) throw new Error('Invalid connection offer.');
@@ -535,7 +565,9 @@ export class TransferSession {
     if (chunkLimit <= 0) throw new Error('The peer cannot receive transfer frames.');
     for (let cursor = 0; cursor < bytes.byteLength; cursor += chunkLimit) {
       const frame = encodeChunk(entry.id, this.sent + cursor, bytes.subarray(cursor, cursor + chunkLimit));
-      if (data.bufferedAmount + frame.byteLength > CREDIT_BYTES) await waitForDrain(data, this.abort.signal);
+      if (data.bufferedAmount + frame.byteLength > CREDIT_BYTES) {
+        await waitForDrain(data, this.abort.signal, () => Boolean(this.snapshot.paused));
+      }
       if (this.finished) return;
       data.send(frame);
       this.trackBuffer(buffer.byteLength + data.bufferedAmount);

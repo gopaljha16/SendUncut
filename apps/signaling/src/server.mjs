@@ -15,6 +15,26 @@ const emit = (socket, body) => {
   if (socket.bufferedAmount > MAX_MESSAGE * 4) return socket.close(1008, 'Slow signaling connection');
   socket.send(JSON.stringify(body));
 };
+const takeWindowSlot = (limits, ip, maxCount, now) => {
+  if (!limits.has(ip) && limits.size >= 2_000) {
+    for (const [key, entry] of limits) if (entry.until <= now) limits.delete(key);
+    if (limits.size >= 2_000) return false;
+  }
+  let usage = limits.get(ip);
+  if (!usage || usage.until <= now) {
+    usage = { count: 0, until: now + 60_000 };
+    limits.set(ip, usage);
+  }
+  return ++usage.count <= maxCount;
+};
+const upgradeIp = (request, trustProxy) => {
+  const remote = request.socket.remoteAddress ?? 'unknown';
+  if (!trustProxy) return remote;
+  const forwarded = request.headers['x-forwarded-for'];
+  if (typeof forwarded !== 'string' || !forwarded) return remote;
+  const hops = forwarded.split(',').map((part) => part.trim()).filter(Boolean);
+  return hops[Math.max(0, hops.length - Number(trustProxy))] ?? remote;
+};
 
 export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir, https, reportCounts } = {}) {
   if (!origins?.length) throw new Error('Configure at least one allowed browser origin.');
@@ -24,6 +44,8 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
   const rooms = roomStore(limits);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE, perMessageDeflate: false });
   const creationLimits = new Map();
+  const upgradeLimits = new Map();
+  const activePerIp = new Map();
   const counts = { created: 0, approved: 0, complete: 0, failed: 0, canceled: 0, deniedJoins: 0 };
   const report = () => {
     if (!reportCounts || !Object.values(counts).some(Boolean)) return;
@@ -33,7 +55,10 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
   const clocks = setInterval(() => {
     report();
     rooms.sweep();
-    for (const [ip, entry] of creationLimits) if (entry.until <= Date.now()) creationLimits.delete(ip);
+    const now = Date.now();
+    for (const map of [creationLimits, upgradeLimits]) {
+      for (const [ip, entry] of map) if (entry.until <= now) map.delete(ip);
+    }
     for (const socket of sockets.clients) {
       if (!socket.isAlive) socket.terminate();
       else if (socket.readyState === OPEN) {
@@ -65,16 +90,9 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
   });
   app.post('/v1/sessions', async (request, reply) => {
     if (request.body != null) return reply.code(400).send({ error: 'Session creation takes an empty request.' });
-    if (!creationLimits.has(request.ip) && creationLimits.size >= 2_000) {
-      return reply.code(429).send({ error: 'Too many session requests.' });
+    if (!takeWindowSlot(creationLimits, request.ip, 12, Date.now())) {
+      return reply.code(429).send({ error: 'Please wait before creating another session.' });
     }
-    const now = Date.now();
-    let usage = creationLimits.get(request.ip);
-    if (!usage || usage.until <= now) {
-      usage = { count: 0, until: now + 60_000 };
-      creationLimits.set(request.ip, usage);
-    }
-    if (++usage.count > 12) return reply.code(429).send({ error: 'Please wait before creating another session.' });
     const room = rooms.create();
     if (room) counts.created++;
     return room ? reply.code(201).send(room) : reply.code(503).send({ error: 'All session slots are in use.' });
@@ -86,10 +104,16 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       return;
     }
-    if (sockets.clients.size >= 1_200) return socket.destroy();
-    sockets.handleUpgrade(request, socket, head, (ws) => sockets.emit('connection', ws));
+    const ip = upgradeIp(request, trustProxy);
+    const active = activePerIp.get(ip) ?? 0;
+    if (sockets.clients.size >= 1_200 || active >= 16 || !takeWindowSlot(upgradeLimits, ip, 40, Date.now())) {
+      socket.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    sockets.handleUpgrade(request, socket, head, (ws) => sockets.emit('connection', ws, ip));
   });
-  sockets.on('connection', (socket) => {
+  sockets.on('connection', (socket, ip = 'unknown') => {
+    activePerIp.set(ip, (activePerIp.get(ip) ?? 0) + 1);
     socket.isAlive = true;
     socket.on('pong', () => { socket.isAlive = true; });
     socket.on('error', () => socket.terminate());
@@ -105,6 +129,9 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
     };
     socket.on('close', () => {
       clearTimeout(deadline);
+      const count = (activePerIp.get(ip) ?? 1) - 1;
+      if (count <= 0) activePerIp.delete(ip);
+      else activePerIp.set(ip, count);
       if (!room || room[role].socket !== socket) return;
       room[role].socket = undefined;
       emit(room[opposite(role)].socket, { type: 'PEER_OFFLINE' });
@@ -132,6 +159,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
         join.peer.socket = socket;
         clearTimeout(deadline);
         rooms.touch(room);
+        if (reconnect && room.approved) room.negotiation = 'offer';
         emit(socket, { type: 'JOINED', role, reconnectToken: join.issued, approved: room.approved });
         if (room.sender.socket && room.receiver.socket) {
           emit(room.sender.socket, { type: 'PEER_READY' });

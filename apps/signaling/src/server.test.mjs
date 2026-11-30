@@ -109,19 +109,42 @@ test('signaling checks origins, one-time roles, approval and negotiation order',
   send(receiver, { type: 'ANSWER', description: { type: 'answer', sdp: 'example answer' } });
   assert.equal((await answer).type, 'ANSWER');
 
+  const inFlightOffer = receive(receiver);
+  send(sender, { type: 'OFFER', description: { type: 'offer', sdp: 'dropped offer' } });
+  assert.equal((await inFlightOffer).type, 'OFFER');
   const disconnected = receive(sender);
   receiver.close();
   assert.equal((await disconnected).type, 'PEER_OFFLINE');
   const reconnect = await connect();
+  const senderPeerReady = receive(sender);
   assert.equal((await join(reconnect, 'receiver', receiverJoin.reconnectToken, 'RECONNECT')).type, 'JOINED');
+  assert.equal((await senderPeerReady).type, 'PEER_READY');
+  // Reconnecting resets negotiation to 'offer' even if an offer was in flight before disconnect.
+  assert.equal((await receive(reconnect)).type, 'APPROVE');
+  const restartedOffer = receive(reconnect);
+  send(sender, { type: 'OFFER', description: { type: 'offer', sdp: 'restarted offer' } });
+  assert.equal((await restartedOffer).type, 'OFFER');
   const wrongOrder = receive(reconnect);
-  send(reconnect, { type: 'ANSWER', description: { type: 'answer', sdp: 'unsolicited' } });
-  // A reconnected, approved receiver receives an approval event before the rejection.
-  const queued = await wrongOrder;
-  assert.equal(queued.type === 'APPROVE' ? (await receive(reconnect)).type : queued.type, 'ERROR');
+  send(reconnect, { type: 'OFFER', description: { type: 'offer', sdp: 'wrong role' } });
+  assert.equal((await wrongOrder).type, 'ERROR');
   const closed = once(sender, 'close');
   send(sender, { type: 'LEAVE', outcome: 'failed' });
   await closed;
   await app.close();
   assert.deepEqual(reports, [{ created: 1, approved: 1, complete: 0, failed: 1, canceled: 0, deniedJoins: 2 }]);
+});
+
+test('signaling limits concurrent WebSocket connections per IP', { timeout: 15_000 }, async (t) => {
+  const app = buildSignaling({ origins: [origin] });
+  t.after(() => app.close());
+  const address = await app.listen({ host: '127.0.0.1', port: 0 });
+  const wsUrl = address.replace('http:', 'ws:') + '/v1/signal';
+  const opened = [];
+  t.after(() => opened.forEach((ws) => ws.terminate()));
+  for (let i = 0; i < 16; i++) {
+    const ws = new WebSocket(wsUrl, { origin });
+    await once(ws, 'open');
+    opened.push(ws);
+  }
+  await assert.rejects(once(new WebSocket(wsUrl, { origin }), 'open'), /429/);
 });
