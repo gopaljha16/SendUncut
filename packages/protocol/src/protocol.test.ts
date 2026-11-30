@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { decodeChunk, encodeChunk, readControl, readManifest, safeName } from './protocol.ts';
+import { BATCH_BYTES, CREDIT_BYTES, MAX_CREDIT_BYTES, decodeChunk, encodeChunk, readControl, readManifest, safeName } from './protocol.ts';
+
+test('flow-control credit bounds stay aligned to batch size', () => {
+  assert.ok(CREDIT_BYTES >= BATCH_BYTES && MAX_CREDIT_BYTES >= CREDIT_BYTES);
+  assert.equal(CREDIT_BYTES % BATCH_BYTES, 0);
+  assert.equal(MAX_CREDIT_BYTES % BATCH_BYTES, 0);
+});
 
 test('chunk codec preserves exact bytes and large safe offsets', () => {
   const original = Uint8Array.from([0, 255, 17]);

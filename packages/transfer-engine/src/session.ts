@@ -1,5 +1,5 @@
 import {
-  BATCH_BYTES, CHUNK_BYTES, CREDIT_BYTES, FRAME_HEADER, MAX_CONTROL, VERSION, decodeChunk, encodeChunk,
+  BATCH_BYTES, CHUNK_BYTES, CREDIT_BYTES, FRAME_HEADER, MAX_CONTROL, MAX_CREDIT_BYTES, VERSION, decodeChunk, encodeChunk,
   readControl, readManifest, sha256Pattern, type Control, type Entry,
 } from '@senduncut/protocol';
 import type { Destination, OpenDestination } from './save';
@@ -172,6 +172,9 @@ export class TransferSession {
   private writer?: Destination;
   private openDestination?: OpenDestination;
   private hash?: HashWorker;
+  private hashTail: Promise<void> = Promise.resolve();
+  private sendCredit = CREDIT_BYTES;
+  private receiveCredit = MAX_CREDIT_BYTES;
   private sent = 0;
   private acknowledged = 0;
   private batch?: Uint8Array<ArrayBuffer>;
@@ -412,7 +415,7 @@ export class TransferSession {
     }
     this.data = channel;
     channel.binaryType = 'arraybuffer';
-    channel.bufferedAmountLowThreshold = 1024 * 1024;
+    channel.bufferedAmountLowThreshold = Math.min(2 * 1024 * 1024, CREDIT_BYTES / 2);
     channel.onerror = () => this.fail('The direct transfer connection failed.');
     channel.onclose = () => { if (!this.finished) this.fail('The other person closed the connection.'); };
     channel.onopen = async () => {
@@ -437,7 +440,7 @@ export class TransferSession {
       const size = typeof data === 'string' ? data.length : data.byteLength;
       this.pendingBytes += size;
       this.trackBuffer(this.pendingBytes + (this.batch?.byteLength ?? 0));
-      if (this.pendingBytes > CREDIT_BYTES + CHUNK_BYTES + MAX_CONTROL) return this.fail('The peer exceeded the receive window.');
+      if (this.pendingBytes > this.receiveCredit + CHUNK_BYTES + MAX_CONTROL) return this.fail('The peer exceeded the receive window.');
       this.queue = this.queue.then(async () => {
         if (this.finished) return;
         if (typeof data === 'string') await this.handleControl(readControl(data));
@@ -451,7 +454,7 @@ export class TransferSession {
     if (this.snapshot.phase !== 'compare' || !this.snapshot.code || this.snapshot.approvedLocally) return;
     try {
       this.update({ approvedLocally: true });
-      this.sendControl('HELLO', { resumable: true });
+      this.sendControl('HELLO', { resumable: true, maxCredit: MAX_CREDIT_BYTES });
       this.tryPair();
     } catch (error) { this.fail(reason(error)); }
   }
@@ -490,7 +493,7 @@ export class TransferSession {
       this.acknowledged = offset;
       this.started = performance.now();
       this.update({ phase: 'running', bytes: offset });
-      this.sendControl('ACCEPT', { credit: CREDIT_BYTES, ids, offset, proof });
+      this.sendControl('ACCEPT', { credit: this.receiveCredit, ids, offset, proof });
     } catch (error) {
       this.openDestination = undefined;
       await this.writer?.abort().catch(() => {});
@@ -521,7 +524,25 @@ export class TransferSession {
     return this.hash;
   }
 
+  private async enqueueHash(buffer: ArrayBuffer) {
+    await this.hashTail;
+    if (this.finished) return;
+    this.hashTail = this.integrity()
+      .process(buffer)
+      .then(() => undefined)
+      .catch((error) => {
+        this.fail(reason(error));
+      });
+  }
+
+  private async finishDigest() {
+    await this.hashTail;
+    if (this.finished) throw new Error('Transfer stopped.');
+    return this.integrity().process('digest');
+  }
+
   private async hashPrefix(file: File, length: number) {
+    await this.hashTail;
     for (let offset = 0; offset < length; offset += BATCH_BYTES) {
       if (this.finished) throw new Error('Transfer stopped.');
       const block = await file.slice(offset, Math.min(length, offset + BATCH_BYTES)).arrayBuffer();
@@ -565,7 +586,7 @@ export class TransferSession {
     if (chunkLimit <= 0) throw new Error('The peer cannot receive transfer frames.');
     for (let cursor = 0; cursor < bytes.byteLength; cursor += chunkLimit) {
       const frame = encodeChunk(entry.id, this.sent + cursor, bytes.subarray(cursor, cursor + chunkLimit));
-      if (data.bufferedAmount + frame.byteLength > CREDIT_BYTES) {
+      if (data.bufferedAmount + frame.byteLength > this.sendCredit) {
         await waitForDrain(data, this.abort.signal, () => Boolean(this.snapshot.paused));
       }
       if (this.finished) return;
@@ -573,7 +594,7 @@ export class TransferSession {
       this.trackBuffer(buffer.byteLength + data.bufferedAmount);
     }
     this.sent = end;
-    await this.integrity().process(buffer);
+    await this.enqueueHash(buffer);
   }
 
   private async pump() {
@@ -581,11 +602,11 @@ export class TransferSession {
     const entry = this.entry;
     if (this.finished || this.snapshot.paused || !file || !entry) return;
     if (this.acknowledged === file.size && !this.pendingDigest) {
-      this.pendingDigest = await this.integrity().process('digest');
-      this.sendControl('FILE_END', { id: entry.id, size: file.size, digest: this.pendingDigest });
+      this.pendingDigest = await this.finishDigest();
+      if (!this.finished) this.sendControl('FILE_END', { id: entry.id, size: file.size, digest: this.pendingDigest });
       return;
     }
-    while (!this.finished && !this.snapshot.paused && this.sent < file.size && this.sent - this.acknowledged < CREDIT_BYTES) {
+    while (!this.finished && !this.snapshot.paused && this.sent < file.size && this.sent - this.acknowledged < this.sendCredit) {
       await this.sendBatch();
     }
   }
@@ -607,7 +628,7 @@ export class TransferSession {
     const batch = this.batch;
     const size = batch.byteLength;
     await this.writer.write(batch);
-    await this.integrity().process(batch.buffer);
+    await this.enqueueHash(batch.buffer);
     this.acknowledged += size;
     this.batchLength = 0;
     this.batch = undefined;
@@ -623,6 +644,10 @@ export class TransferSession {
     }
     if (message.type === 'HELLO' && !this.remoteCompared) {
       this.remoteCompared = true;
+      const peerMaxCredit = typeof message.maxCredit === 'number' && Number.isSafeInteger(message.maxCredit) &&
+        message.maxCredit >= CREDIT_BYTES && message.maxCredit <= MAX_CREDIT_BYTES && message.maxCredit % BATCH_BYTES === 0
+        ? message.maxCredit : CREDIT_BYTES;
+      this.receiveCredit = Math.min(MAX_CREDIT_BYTES, peerMaxCredit);
       this.update({ resumable: message.resumable === true });
       this.tryPair();
       return;
@@ -634,7 +659,11 @@ export class TransferSession {
       return;
     }
     if (message.type === 'ACCEPT' && this.role === 'sender' && this.snapshot.phase === 'compare') {
-      if (message.credit !== CREDIT_BYTES) throw new Error('The recipient offered an invalid receive window.');
+      if (typeof message.credit !== 'number' || !Number.isSafeInteger(message.credit) ||
+          message.credit < CREDIT_BYTES || message.credit > MAX_CREDIT_BYTES || message.credit % BATCH_BYTES !== 0) {
+        throw new Error('The recipient offered an invalid receive window.');
+      }
+      this.sendCredit = message.credit;
       this.files = this.selectEntries(message.ids).map((entry) => this.files[entry.id]);
       const offset = message.offset === undefined ? 0 : message.offset;
       if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > this.files[0].size ||
@@ -698,7 +727,7 @@ export class TransferSession {
         typeof message.digest !== 'string' || !sha256Pattern.test(message.digest)) {
       throw new Error('The file ended before all bytes arrived.');
     }
-    const digest = await this.integrity().process('digest');
+    const digest = await this.finishDigest();
     if (digest !== message.digest) throw new Error('The saved file failed its SHA-256 check.');
     await this.writer.close();
     if (this.writer?.savedFile) {
