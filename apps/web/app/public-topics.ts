@@ -85,6 +85,16 @@ export const topics = {
       'Use SendUncut for lawful transfers. Do not send malicious files or use the service to interfere with other users.',
     ],
   },
+  'supported-browsers': {
+    title: 'Browser compatibility and tested limits',
+    intro: 'Support depends on File System Access capabilities rather than browser version numbers alone.',
+    details: [
+      'Desktop Chrome and Edge support direct streaming to a chosen file or folder, single-file checkpoints, and large transfers bounded by disk space.',
+      'Firefox, Safari, and mobile browsers fall back to in-memory downloads capped at 128 MB when direct disk saving is unavailable.',
+      'Automated Chromium tests have verified 1 GB transfers and checkpoint recovery locally. Independent cross-network 10 GB and 50 GB benchmarks are still pending.',
+      'Connections currently require a direct WebRTC path; networks behind strict symmetric NATs or firewalls may need a hotspot until controlled relay support is enabled.',
+    ],
+  },
 } as const;
 
 export function siteOrigin() {

@@ -21,6 +21,16 @@ export const metadata: Metadata = {
   title: { default: 'Send Large Videos Without Compression | SendUncut', template: '%s | SendUncut' },
   description: 'Send original files directly from your browser. Keep the quality, metadata and every original byte.',
   metadataBase: origin,
+  icons: {
+    icon: '/icons/192.png',
+    apple: '/icons/192.png',
+  },
+  openGraph: {
+    type: 'website',
+    siteName: 'SendUncut',
+    title: 'Send Large Videos Without Compression | SendUncut',
+    description: 'Send original files directly from your browser. Keep the quality, metadata and every original byte.',
+  },
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {

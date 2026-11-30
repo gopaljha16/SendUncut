@@ -2,8 +2,18 @@ import Link from 'next/link';
 import ThemeSwitch from './theme-switch';
 
 export default function Home() {
+  const structuredData = {
+    '@context': 'https://schema.org',
+    '@type': 'WebApplication',
+    name: 'SendUncut',
+    applicationCategory: 'UtilitiesApplication',
+    operatingSystem: 'Any',
+    description: 'Direct browser-to-browser file transfer preserving original bytes and SHA-256 verification.',
+    offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+  };
   return (
     <>
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(structuredData) }} />
       <a className="skip-link" href="#main">Skip to content</a>
       <header className="site-header">
         <Link className="wordmark" href="/" aria-label="SendUncut home">
@@ -142,6 +152,7 @@ export default function Home() {
         </Link>
         <nav className="workspace-actions" aria-label="Footer navigation">
           <Link href="/send-video-without-compression/">Video sharing</Link>
+          <Link href="/supported-browsers/">Compatibility</Link>
           <Link href="/tools/transfer-time-calculator/">Transfer calculator</Link>
           <Link href="/tools/video-file-size-calculator/">Size calculator</Link>
           <Link href="/help/">Help</Link>
