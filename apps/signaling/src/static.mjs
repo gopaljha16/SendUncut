@@ -26,6 +26,10 @@ export function mountStatic(app, directory) {
     if (!info.isFile()) return reply.code(404).send();
     if (path.startsWith('/_next/static/')) reply.header('Cache-Control', 'public, max-age=31536000, immutable');
     if (path.startsWith('/transfer/')) reply.header('X-Robots-Tag', 'noindex, nofollow');
+    if (extname(target) === '.html') {
+      reply.header('X-Frame-Options', 'DENY');
+      reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    }
     return reply.header('Content-Length', info.size).type(mime.get(extname(target))).send(createReadStream(target));
   });
 }

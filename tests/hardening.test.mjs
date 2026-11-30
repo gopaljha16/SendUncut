@@ -19,3 +19,10 @@ test('private export permits generated scripts and the configured WSS origin', (
   assert.ok(html.indexOf('Content-Security-Policy') < html.indexOf('<script>'));
   assert.ok(!html.includes("'unsafe-inline'"));
 });
+
+test('same-origin private export still receives a strict self CSP', () => {
+  const html = addPolicy('<html><head><script>self.__next_f=[]</script></head><body></body></html>');
+  assert.ok(html.includes("connect-src 'self'"));
+  assert.ok(!html.includes("'unsafe-inline'"));
+  assert.equal(addPolicy(html), html);
+});
