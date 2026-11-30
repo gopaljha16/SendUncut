@@ -432,30 +432,48 @@ export class TransferSession {
     if (this.role === 'sender') this.sendControl('MANIFEST', { entries: this.snapshot.entries });
   }
 
-  private selectEntries(ids: unknown) {
+  private selectEntries(ids: unknown, apply = true) {
     if (!Array.isArray(ids) || !ids.length || ids.some((id) => !Number.isSafeInteger(id))) throw new Error('Choose at least one file.');
     const selected = this.snapshot.entries.filter((entry) => ids.includes(entry.id));
     if (selected.length !== ids.length) throw new Error('The selected files do not match the transfer.');
-    this.update({ entries: selected, total: selected.reduce((sum, entry) => sum + entry.size, 0) });
+    if (apply) this.update({ entries: selected, total: selected.reduce((sum, entry) => sum + entry.size, 0) });
     return selected;
   }
 
   async accept(openDestination: OpenDestination, ids: number[]) {
     if (this.role !== 'receiver' || this.snapshot.phase !== 'select-save' || this.openDestination) return;
-    this.openDestination = openDestination;
+    let selected: Entry[];
     try {
-      this.selectEntries(ids);
-      await this.prepareReceiver();
-      if (this.finished) return;
-      const prefix = this.writer?.prefix;
+      selected = this.selectEntries(ids, false);
+      const writer = await openDestination(selected[0]);
+      if (this.finished) {
+        await writer.abort();
+        return;
+      }
+      this.writer = writer;
+      const prefix = writer.prefix;
       const offset = prefix?.size ?? 0;
       const proof = prefix && offset ? await this.hashPrefix(prefix, offset) : undefined;
       if (this.finished) return;
+      this.openDestination = openDestination;
+      this.update({ entries: selected, total: selected.reduce((sum, entry) => sum + entry.size, 0) });
       this.acknowledged = offset;
       this.started = performance.now();
       this.update({ phase: 'running', bytes: offset });
       this.sendControl('ACCEPT', { credit: CREDIT_BYTES, ids, offset, proof });
-    } catch (error) { this.fail(reason(error)); }
+    } catch (error) {
+      this.openDestination = undefined;
+      await this.writer?.abort().catch(() => {});
+      this.writer = undefined;
+      this.hash?.close();
+      this.hash = undefined;
+      if (this.finished) return;
+      if (this.data?.readyState !== 'open') {
+        this.fail(reason(error));
+        return;
+      }
+      throw new Error(reason(error));
+    }
   }
 
   private async prepareReceiver() {
@@ -593,8 +611,10 @@ export class TransferSession {
         if (this.files.length !== 1 || !this.snapshot.resumable || typeof message.proof !== 'string' ||
             !sha256Pattern.test(message.proof)) throw new Error('Invalid checkpoint proof.');
         if (await this.hashPrefix(this.files[0], offset) !== message.proof) {
-          this.sendControl('CHECKPOINT_MISMATCH');
-          throw new Error('The saved partial file differs from the source.');
+          try { if (this.data?.readyState === 'open') this.sendControl('CHECKPOINT_MISMATCH'); } catch {}
+          this.update({ phase: 'failed', message: 'The saved partial file differs from the source.' });
+          setTimeout(() => this.teardown(), 150);
+          return;
         }
         this.sent = this.acknowledged = offset;
       }

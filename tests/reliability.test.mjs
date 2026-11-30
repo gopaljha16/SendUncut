@@ -68,7 +68,10 @@ test('single-file checkpoints survive reload and reject a different source', { t
   altered[0] ^= 1;
   await pair(altered);
   await save();
-  await sender.getByText('The saved partial file differs from the source.', { exact: true }).waitFor();
+  await Promise.all([
+    sender.getByText('The saved partial file differs from the source.', { exact: true }).waitFor(),
+    receiver.getByText(/saved partial file differs from the source/i).waitFor(),
+  ]);
   assert.deepEqual(await saved(), partial);
   for (const [failure, message] of [['QuotaExceededError', /out of space/], ['NotAllowedError', /lost permission/]]) {
     await receiver.reload();

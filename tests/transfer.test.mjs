@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:net';
+import { release } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { chromium } from 'playwright';
@@ -51,8 +52,9 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
   let server;
   let signaling;
   let browser;
+  let receiverContext;
   t.after(async () => {
-    try { await Promise.all([browser?.close(), server?.close(), signaling?.close()]); }
+    try { await Promise.all([browser?.close(), receiverContext?.close(), server?.close(), signaling?.close()]); }
     finally { await rm(folder, { recursive: true, force: true, maxRetries: 4 }); }
   });
   const output = resolve(process.env.TRANSFER_TEST_BUILD || 'apps/web/out');
@@ -82,7 +84,9 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
   }
   browser = await chromium.launch();
   const sender = await (await browser.newContext({ ignoreHTTPSErrors: tlsTest && !hosted })).newPage();
-  const receiverContext = await browser.newContext({ ignoreHTTPSErrors: tlsTest && !hosted });
+  receiverContext = await chromium.launchPersistentContext(join(folder, 'receiver-profile'), {
+    ignoreHTTPSErrors: tlsTest && !hosted,
+  });
   // Headless Chromium substitutes a disk-backed handle for the interactive OS picker.
   await receiverContext.addInitScript(() => {
     window.showSaveFilePicker = async ({ suggestedName }) =>
@@ -148,7 +152,7 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
       const outcome = page.getByRole('heading', { name: /Transfer verified|Transfer interrupted/ });
       await outcome.waitFor({ timeout: Math.max(60_000, testTimeout - 120_000) });
       const result = await outcome.textContent();
-      assert.equal(result, 'Transfer verified', result === 'Transfer interrupted' ? await page.getByRole('alert').textContent() : undefined);
+      assert.equal(result, 'Transfer verified', result === 'Transfer interrupted' ? await page.locator('.workspace [role="alert"]').textContent() : undefined);
       assert.equal(await page.getByText('Direct connection', { exact: true }).count(), 1);
     }));
   } catch (error) {
@@ -188,6 +192,7 @@ test('approved and verified browsers transfer ' + size + ' bytes to disk', { tim
     catch (error) { if (error.name === 'NotFoundError') return false; throw error; }
   }), false);
   t.diagnostic(JSON.stringify({
+    browser: browser.version(), platform: process.platform, osRelease: release(),
     size, sha256: expected, elapsedMs: elapsed, mbps: elapsed ? Math.round(size * .08 / elapsed) / 10 : 0,
     peakBufferBytes, sampledJsHeapBytes: heapPeaks,
   }));

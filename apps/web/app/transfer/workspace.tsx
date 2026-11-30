@@ -94,6 +94,15 @@ export default function Workspace() {
     if (!active) wakeLock.current?.release().catch(() => {});
   }, [active]);
 
+  useEffect(() => {
+    if (!active) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [active]);
+
   function addFiles(selection: FileList | File[]) {
     const list = Array.from(selection);
     if (!list.length) return;
