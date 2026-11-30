@@ -45,6 +45,10 @@ test('the static export supports keyboard navigation and keeps private routes ou
   await page.getByRole('heading', { name: /Private transfer|Send original files/ }).waitFor();
   await page.waitForFunction(() =>
     document.querySelector('button[aria-label="Light theme"]')?.getAttribute('aria-pressed') === 'true');
+  await page.reload();
+  await page.waitForFunction(() =>
+    document.documentElement.dataset.theme === 'light' &&
+    document.querySelector('button[aria-label="Light theme"]')?.getAttribute('aria-pressed') === 'true');
   assert.match(await page.locator('meta[name=robots]').getAttribute('content'), /noindex/);
   assert.equal(await page.locator('meta[name=referrer]').getAttribute('content'), 'no-referrer');
   await page.goto('http://127.0.0.1:' + server.address().port + '/tools/transfer-time-calculator/');

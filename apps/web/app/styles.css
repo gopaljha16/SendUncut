@@ -748,7 +748,8 @@ code,
 }
 
 .path-tag,
-.verified {
+.verified,
+.file-active {
   display: inline-flex;
   align-items: center;
   gap: 0.38rem;
@@ -758,6 +759,11 @@ code,
   color: var(--green-text);
   font-size: 0.8125rem;
   font-weight: 600;
+}
+
+.file-active {
+  background: rgba(99, 102, 241, 0.16);
+  color: var(--accent);
 }
 
 .path-dot {

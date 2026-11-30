@@ -76,6 +76,7 @@ export default function Workspace() {
   const [dragging, setDragging] = useState(false);
   const [keepAwake, setKeepAwake] = useState(false);
   const [saveCapability, setSaveCapability] = useState({ single: false, folder: false, downloadLimit: 0 });
+  const [availableStorage, setAvailableStorage] = useState<number>();
   const [excluded, setExcluded] = useState(() => new Set<number>());
   const active = snapshot && !['complete', 'failed', 'canceled'].includes(snapshot.phase);
   const isInvitation = fragment.startsWith('#') && fragment.length > 1;
@@ -103,11 +104,38 @@ export default function Workspace() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [active]);
 
+  useEffect(() => {
+    if (snapshot?.phase !== 'select-save' || !navigator.storage?.estimate) return;
+    let cancelled = false;
+    navigator.storage
+      .estimate()
+      .then(({ quota, usage }) => {
+        if (!cancelled && typeof quota === 'number' && typeof usage === 'number') {
+          setAvailableStorage(Math.max(0, quota - usage));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [snapshot?.phase]);
+
   function addFiles(selection: FileList | File[]) {
     const list = Array.from(selection);
     if (!list.length) return;
-    setFiles((previous) => [...previous, ...list].slice(0, 100));
-    setMessage(list.length + files.length > 100 ? 'One transfer can include up to 100 files.' : '');
+    const keyOf = (file: File) => `${file.webkitRelativePath || file.name}:${file.size}:${file.lastModified}`;
+    const seen = new Set(files.map(keyOf));
+    const unique = list.filter((file) => {
+      const key = keyOf(file);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    const combined = [...files, ...unique];
+    setFiles(combined.slice(0, 100));
+    if (combined.length > 100) setMessage('One transfer can include up to 100 files.');
+    else if (unique.length < list.length) setMessage('Skipped duplicate files already in this transfer.');
+    else setMessage('');
   }
 
   async function start(nextRole: 'sender' | 'receiver') {
@@ -205,6 +233,20 @@ export default function Workspace() {
   const canShare = role === 'sender' && (phase === 'waiting' || phase === 'approval');
   const activeStep = currentStepIndex(phase);
   const isErrorTerminal = phase === 'failed' || phase === 'canceled';
+  const priorCompletedBytes = snapshot
+    ? snapshot.entries.slice(0, snapshot.completed).reduce((sum, entry) => sum + entry.size, 0)
+    : 0;
+  const currentEntry = snapshot?.entries[snapshot.completed];
+  const currentFileBytes =
+    phase === 'running' && currentEntry
+      ? Math.max(0, Math.min(currentEntry.size, snapshot.bytes - priorCompletedBytes))
+      : 0;
+  const storageWarning =
+    phase === 'select-save' &&
+    diskSave &&
+    availableStorage !== undefined &&
+    selectedSize > 0 &&
+    availableStorage < selectedSize * (!directorySave && selected.length === 1 && snapshot?.resumable ? 2 : 1);
 
   return (
     <div className="workspace">
@@ -399,6 +441,11 @@ export default function Workspace() {
                     <span className="file-name">{name}</span>
                     <span className="file-size">{formatBytes(entry.size)}</span>
                     {index < snapshot.completed && <span className="verified">Verified</span>}
+                    {phase === 'running' && index === snapshot.completed && (
+                      <span className="file-active tabular">
+                        {entry.size ? Math.min(100, Math.floor((currentFileBytes * 100) / entry.size)) + '%' : 'Active'}
+                      </span>
+                    )}
                   </li>
                 );
               })}
@@ -434,6 +481,11 @@ export default function Workspace() {
               {selected.length === 1 && !directorySave && diskSave && snapshot.resumable && (
                 <p className="checkpoint-note">
                   Choose an empty file or your previous partial download. If either tab closes, use a fresh invitation and select the same file here. Keep it until both people see Transfer verified. Checking a large file can take time.
+                </p>
+              )}
+              {storageWarning && availableStorage !== undefined && (
+                <p className="status-banner warning" role="status">
+                  Your browser reports about {formatBytes(availableStorage)} of available storage. Saving this transfer—especially with checkpoints—can temporarily need extra free space on the destination drive.
                 </p>
               )}
             </div>
