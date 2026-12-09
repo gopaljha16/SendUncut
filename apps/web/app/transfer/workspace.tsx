@@ -148,6 +148,8 @@ export default function Workspace() {
     if (!active) return;
     const warn = (event: BeforeUnloadEvent) => {
       event.preventDefault();
+      // Safari and older Firefox only show the leave-page prompt when returnValue is set.
+      event.returnValue = '';
     };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
