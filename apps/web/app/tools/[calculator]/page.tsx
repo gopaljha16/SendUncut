@@ -1,41 +1,51 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import { ArrowRight } from 'lucide-react';
-import { BrandMark } from '@/components/brand-mark';
+import { PageShell } from '@/components/page-shell';
 import { buttonVariants } from '@/components/ui/button';
-import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Card, CardContent, CardHeader } from '@/components/ui/card';
 import { siteOrigin } from '../../public-topics';
-import ThemeSwitch from '../../theme-switch';
 import Calculator from './calculator';
 
-const tools = ['transfer-time-calculator', 'video-file-size-calculator'];
-const toolTitle = (slug: string) => (slug === 'video-file-size-calculator' ? 'Video file size calculator' : 'Transfer time calculator');
+const tools = {
+  'transfer-time-calculator': {
+    title: 'Transfer time calculator',
+    description: 'Estimate how long a large file or video takes to send from its size and your connection speed.',
+  },
+  'video-file-size-calculator': {
+    title: 'Video file size calculator',
+    description: 'Estimate the size of a video recording from its bitrate and duration before you send it.',
+  },
+} as const;
+const toolFor = (slug: string) =>
+  Object.hasOwn(tools, slug) ? tools[slug as keyof typeof tools] : tools['transfer-time-calculator'];
 type Props = { params: Promise<{ calculator: string }> };
 
 export function generateStaticParams() {
-  return tools.map((calculator) => ({ calculator }));
+  return Object.keys(tools).map((calculator) => ({ calculator }));
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {
   const { calculator } = await params;
   const origin = siteOrigin();
+  const { title, description } = toolFor(calculator);
+  const url = origin ? new URL('/tools/' + calculator + '/', origin) : undefined;
   return {
-    title: toolTitle(calculator),
-    alternates: origin && { canonical: new URL('/tools/' + calculator + '/', origin) },
+    title,
+    description,
+    alternates: url && { canonical: url },
+    openGraph: { title, description, url },
   };
 }
 
 export default async function CalculatorPage({ params }: Props) {
   const { calculator } = await params;
   return (
-    <main className="mx-auto min-h-dvh w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-10">
-      <div className="mb-6 flex items-center justify-between gap-4">
-        <BrandMark />
-        <ThemeSwitch />
-      </div>
+    <PageShell>
       <Card className="shadow-xl shadow-black/20">
         <CardHeader>
-          <CardTitle className="text-2xl font-bold sm:text-3xl">{toolTitle(calculator)}</CardTitle>
+          <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">{toolFor(calculator).title}</h1>
+          <p className="text-sm text-muted-foreground">{toolFor(calculator).description}</p>
         </CardHeader>
         <CardContent className="space-y-6">
           <Calculator bitrate={calculator === 'video-file-size-calculator'} />
@@ -53,6 +63,6 @@ export default async function CalculatorPage({ params }: Props) {
           </div>
         </CardContent>
       </Card>
-    </main>
+    </PageShell>
   );
 }

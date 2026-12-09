@@ -2,11 +2,10 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
 import { ArrowRight, Calculator } from 'lucide-react';
-import { BrandMark } from '@/components/brand-mark';
+import { PageShell } from '@/components/page-shell';
 import { buttonVariants } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { siteOrigin, topics } from '../public-topics';
-import ThemeSwitch from '../theme-switch';
 
 type Props = { params: Promise<{ topic: string }> };
 
@@ -36,11 +35,7 @@ export default async function TopicPage({ params }: Props) {
   const content = contentFor((await params).topic);
   if (!content) notFound();
   return (
-    <main className="mx-auto min-h-dvh w-full max-w-3xl px-4 py-6 sm:px-6 sm:py-10">
-      <div className="mb-6 flex items-center justify-between gap-4">
-        <BrandMark />
-        <ThemeSwitch />
-      </div>
+    <PageShell>
       <Card className="shadow-xl shadow-black/20">
         <CardContent className="p-6 sm:p-8">
           <article className="space-y-4">
@@ -66,6 +61,6 @@ export default async function TopicPage({ params }: Props) {
           </article>
         </CardContent>
       </Card>
-    </main>
+    </PageShell>
   );
 }

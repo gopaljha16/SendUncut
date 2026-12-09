@@ -3,6 +3,7 @@ import {
   ArrowRight,
   Calculator,
   CheckCircle2,
+  ChevronDown,
   FileCheck2,
   FolderUp,
   HardDrive,
@@ -11,14 +12,46 @@ import {
   PauseCircle,
   ShieldCheck,
 } from 'lucide-react';
-import { BrandMark } from '@/components/brand-mark';
+import { SiteFooter } from '@/components/site-footer';
+import { SiteHeader } from '@/components/site-header';
 import { Badge } from '@/components/ui/badge';
 import { buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Separator } from '@/components/ui/separator';
-import ThemeSwitch from './theme-switch';
+
+const faqs = [
+  {
+    question: 'Where are my files stored?',
+    answer: 'Files move directly between the sender and recipient browsers. The signaling service exchanges temporary connection information only.',
+  },
+  {
+    question: 'Can I close my browser after sharing the link?',
+    answer: 'Keep both tabs open and online until the transfer finishes and the SHA-256 verification completes.',
+  },
+  {
+    question: 'Which browser should I use?',
+    answer: 'Desktop Chrome and Edge support saving directly to disk. Other browsers fall back to smaller in-memory downloads.',
+  },
+  {
+    question: 'Is there a file size limit?',
+    answer: 'With direct disk saving in desktop Chrome or Edge, the limit is the free space on the recipient’s drive. Browsers without it can download up to 128 MB per transfer.',
+  },
+  {
+    question: 'What if the browsers cannot connect?',
+    answer: 'Some networks block direct connections. Try another network, such as a mobile hotspot, and create a new invitation.',
+  },
+];
 
 export default function Home() {
+  const faqData = {
+    '@context': 'https://schema.org',
+    '@type': 'FAQPage',
+    mainEntity: faqs.map((faq) => ({
+      '@type': 'Question',
+      name: faq.question,
+      acceptedAnswer: { '@type': 'Answer', text: faq.answer },
+    })),
+  };
   const structuredData = {
     '@context': 'https://schema.org',
     '@type': 'WebApplication',
@@ -31,24 +64,10 @@ export default function Home() {
   return (
     <>
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(structuredData) }} />
+      <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: JSON.stringify(faqData) }} />
       <a className="skip-link" href="#main">Skip to content</a>
 
-      <header className="sticky top-0 z-30 border-b border-border/80 bg-background/80 backdrop-blur-md">
-        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-2.5 px-4 py-3.5 sm:px-5">
-          <BrandMark />
-          <nav aria-label="Main navigation" className="hidden items-center gap-6 text-sm font-medium text-muted-foreground md:flex">
-            <a href="#how" className="hover:text-foreground transition-colors">How it works</a>
-            <a href="#why" className="hover:text-foreground transition-colors">Why direct</a>
-            <a href="#faq" className="hover:text-foreground transition-colors">FAQ</a>
-          </nav>
-          <div className="flex items-center gap-2">
-            <ThemeSwitch />
-            <Link href="/transfer/" className={buttonVariants({ size: 'sm', variant: 'secondary' })}>
-              Open transfer
-            </Link>
-          </div>
-        </div>
-      </header>
+      <SiteHeader />
 
       <main id="main" className="mx-auto w-full max-w-6xl px-4 sm:px-5">
         <section className="grid items-center gap-10 py-14 md:grid-cols-[1.08fr_0.92fr] md:gap-12 md:py-24">
@@ -240,60 +259,22 @@ export default function Home() {
             <h2 className="text-2xl font-bold tracking-tight sm:text-3xl">Questions</h2>
           </div>
           <div className="space-y-3">
-            <Card>
-              <details className="group p-5">
-                <summary className="cursor-pointer list-none font-semibold text-foreground flex items-center justify-between">
-                  Where are my files stored?
-                  <span className="text-muted-foreground text-xs group-open:hidden">Show</span>
-                  <span className="text-muted-foreground text-xs hidden group-open:inline">Hide</span>
-                </summary>
-                <p className="mt-3 text-sm text-muted-foreground leading-relaxed">
-                  Files move directly between the sender and recipient browsers. The signaling service exchanges temporary connection information only.
-                </p>
-              </details>
-            </Card>
-            <Card>
-              <details className="group p-5">
-                <summary className="cursor-pointer list-none font-semibold text-foreground flex items-center justify-between">
-                  Can I close my browser after sharing the link?
-                  <span className="text-muted-foreground text-xs group-open:hidden">Show</span>
-                  <span className="text-muted-foreground text-xs hidden group-open:inline">Hide</span>
-                </summary>
-                <p className="mt-3 text-sm text-muted-foreground leading-relaxed">
-                  Keep both tabs open and online until the transfer finishes and the SHA-256 verification completes.
-                </p>
-              </details>
-            </Card>
-            <Card>
-              <details className="group p-5">
-                <summary className="cursor-pointer list-none font-semibold text-foreground flex items-center justify-between">
-                  Which browser should I use?
-                  <span className="text-muted-foreground text-xs group-open:hidden">Show</span>
-                  <span className="text-muted-foreground text-xs hidden group-open:inline">Hide</span>
-                </summary>
-                <p className="mt-3 text-sm text-muted-foreground leading-relaxed">
-                  Desktop Chrome and Edge support saving directly to disk. Other browsers fall back to smaller in-memory downloads.
-                </p>
-              </details>
-            </Card>
+            {faqs.map((faq) => (
+              <Card key={faq.question}>
+                <details className="group p-5">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-4 font-semibold text-foreground [&::-webkit-details-marker]:hidden">
+                    {faq.question}
+                    <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-180" />
+                  </summary>
+                  <p className="mt-3 text-sm leading-relaxed text-muted-foreground">{faq.answer}</p>
+                </details>
+              </Card>
+            ))}
           </div>
         </section>
       </main>
 
-      <footer className="border-t border-border/80">
-        <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center justify-between gap-4 px-5 py-8">
-          <BrandMark />
-          <nav className="flex flex-wrap items-center gap-5 text-sm text-muted-foreground" aria-label="Footer navigation">
-            <Link href="/send-video-without-compression/" className="hover:text-foreground transition-colors">Video sharing</Link>
-            <Link href="/supported-browsers/" className="hover:text-foreground transition-colors">Compatibility</Link>
-            <Link href="/tools/transfer-time-calculator/" className="hover:text-foreground transition-colors">Transfer calculator</Link>
-            <Link href="/tools/video-file-size-calculator/" className="hover:text-foreground transition-colors">Size calculator</Link>
-            <Link href="/help/" className="hover:text-foreground transition-colors">Help</Link>
-            <Link href="/privacy/" className="hover:text-foreground transition-colors">Privacy</Link>
-            <Link href="/terms/" className="hover:text-foreground transition-colors">Acceptable use</Link>
-          </nav>
-        </div>
-      </footer>
+      <SiteFooter />
     </>
   );
 }
