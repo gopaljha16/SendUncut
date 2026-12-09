@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { Snapshot, TransferSession as Session } from '@senduncut/transfer-engine';
 import {
   AlertCircle,
@@ -86,6 +86,8 @@ export default function Workspace() {
   const objectUrls = useRef<string[]>([]);
   const wakeLock = useRef<WakeLockSentinel | null>(null);
   const transferIsActive = useRef(false);
+  // The user's choice; the browser drops the actual lock whenever the tab is hidden.
+  const wantAwake = useRef(false);
   const [files, setFiles] = useState<File[]>([]);
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [downloads, setDownloads] = useState<DownloadItem[]>([]);
@@ -111,8 +113,36 @@ export default function Workspace() {
 
   useEffect(() => {
     transferIsActive.current = Boolean(active);
-    if (!active) wakeLock.current?.release().catch(() => {});
+    if (!active) {
+      wantAwake.current = false;
+      wakeLock.current?.release().catch(() => {});
+    }
   }, [active]);
+
+  const acquireWakeLock = useCallback(async () => {
+    if (wakeLock.current || !navigator.wakeLock) return;
+    const sentinel = await navigator.wakeLock.request('screen');
+    if (!transferIsActive.current || !wantAwake.current) return sentinel.release();
+    wakeLock.current = sentinel;
+    sentinel.addEventListener(
+      'release',
+      () => {
+        if (wakeLock.current === sentinel) wakeLock.current = null;
+        setKeepAwake(wantAwake.current);
+      },
+      { once: true }
+    );
+  }, []);
+
+  useEffect(() => {
+    const restore = () => {
+      if (document.visibilityState === 'visible' && wantAwake.current && transferIsActive.current) {
+        acquireWakeLock().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', restore);
+    return () => document.removeEventListener('visibilitychange', restore);
+  }, [acquireWakeLock]);
 
   useEffect(() => {
     if (!active) return;
@@ -207,24 +237,20 @@ export default function Workspace() {
 
   async function toggleWakeLock() {
     setMessage('');
+    if (wantAwake.current) {
+      wantAwake.current = false;
+      setKeepAwake(false);
+      await wakeLock.current?.release().catch(() => {});
+      return;
+    }
+    if (!navigator.wakeLock) return setMessage('This browser cannot keep the screen awake for a transfer.');
+    wantAwake.current = true;
+    setKeepAwake(true);
     try {
-      if (wakeLock.current) return await wakeLock.current.release();
-      if (!navigator.wakeLock) return setMessage('This browser cannot keep the screen awake for a transfer.');
-      const sentinel = await navigator.wakeLock.request('screen');
-      if (!transferIsActive.current) return await sentinel.release();
-      wakeLock.current = sentinel;
-      setKeepAwake(true);
-      sentinel.addEventListener(
-        'release',
-        () => {
-          if (wakeLock.current === sentinel) {
-            wakeLock.current = null;
-            setKeepAwake(false);
-          }
-        },
-        { once: true }
-      );
+      await acquireWakeLock();
     } catch {
+      wantAwake.current = false;
+      setKeepAwake(false);
       setMessage('The browser could not keep the screen awake. Keep this tab open.');
     }
   }
