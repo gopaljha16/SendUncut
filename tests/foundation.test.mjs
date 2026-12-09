@@ -32,8 +32,14 @@ test('the static export supports keyboard navigation and keeps private routes ou
   });
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  const page = await browser.newPage({ viewport: { width: 375, height: 800 }, locale: 'en-US' });
+  const systemLight = await browser.newPage({ colorScheme: 'light' });
+  await systemLight.goto('http://127.0.0.1:' + server.address().port);
+  assert.equal(await systemLight.locator('html').getAttribute('data-theme'), 'light');
+  assert.equal(await systemLight.locator('meta[name="theme-color"]').getAttribute('content'), '#f8fafc');
+  await systemLight.close();
+  const page = await browser.newPage({ viewport: { width: 375, height: 800 }, locale: 'en-US', colorScheme: 'dark' });
   await page.goto('http://127.0.0.1:' + server.address().port);
+  assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.keyboard.press('Tab');
   assert.equal(await page.locator(':focus').textContent(), 'Skip to content');
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));

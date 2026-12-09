@@ -1,8 +1,9 @@
-import type { Metadata } from 'next';
+import type { Metadata, Viewport } from 'next';
 import { Geist, Geist_Mono } from 'next/font/google';
 import './styles.css';
 import { siteOrigin } from './public-topics';
 import Installable from './installable';
+import { themeInitScript } from './theme';
 
 const geistSans = Geist({
   subsets: ['latin'],
@@ -17,9 +18,12 @@ const geistMono = Geist_Mono({
 });
 
 const origin = siteOrigin();
+const description = 'Send original files directly from your browser. Keep the quality, metadata and every original byte.';
+
 export const metadata: Metadata = {
   title: { default: 'Send Large Videos Without Compression | SendUncut', template: '%s | SendUncut' },
-  description: 'Send original files directly from your browser. Keep the quality, metadata and every original byte.',
+  description,
+  applicationName: 'SendUncut',
   metadataBase: origin,
   icons: {
     icon: '/icons/192.png',
@@ -29,13 +33,28 @@ export const metadata: Metadata = {
     type: 'website',
     siteName: 'SendUncut',
     title: 'Send Large Videos Without Compression | SendUncut',
-    description: 'Send original files directly from your browser. Keep the quality, metadata and every original byte.',
+    description,
   },
+  twitter: {
+    card: 'summary',
+    title: 'Send Large Videos Without Compression | SendUncut',
+    description,
+  },
+};
+
+export const viewport: Viewport = {
+  width: 'device-width',
+  initialScale: 1,
+  colorScheme: 'dark light',
 };
 
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html lang="en" className={`${geistSans.variable} ${geistMono.variable}`}>
+    // The theme script sets data-theme before hydration, so React must not flag the difference.
+    <html lang="en" className={`${geistSans.variable} ${geistMono.variable}`} suppressHydrationWarning>
+      <head>
+        <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
+      </head>
       <body>{children}<Installable /></body>
     </html>
   );

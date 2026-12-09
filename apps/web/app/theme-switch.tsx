@@ -1,39 +1,41 @@
 'use client';
 
-import { useEffect, useSyncExternalStore } from 'react';
+import { useSyncExternalStore } from 'react';
 import { Moon, Sun } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { themeColors, themeEventName, themeStorageKey, type Theme } from './theme';
 
-const eventName = 'senduncut-theme-change';
-const storageKey = 'senduncut:theme';
+function paint(theme: Theme) {
+  document.documentElement.dataset.theme = theme;
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', themeColors[theme]);
+}
 
 function subscribe(change: () => void) {
-  window.addEventListener(eventName, change);
-  window.addEventListener('storage', change);
+  // Keep every open tab in step when the theme is changed in another one.
+  const syncFromStorage = (event: StorageEvent) => {
+    if (event.key !== themeStorageKey) return;
+    if (event.newValue === 'light' || event.newValue === 'dark') paint(event.newValue);
+    change();
+  };
+  window.addEventListener(themeEventName, change);
+  window.addEventListener('storage', syncFromStorage);
   return () => {
-    window.removeEventListener(eventName, change);
-    window.removeEventListener('storage', change);
+    window.removeEventListener(themeEventName, change);
+    window.removeEventListener('storage', syncFromStorage);
   };
 }
 
-function readStoredTheme(): 'light' | 'dark' | undefined {
+function applyTheme(theme: Theme) {
+  paint(theme);
   try {
-    const saved = localStorage.getItem(storageKey);
-    if (saved === 'light' || saved === 'dark') return saved;
+    localStorage.setItem(themeStorageKey, theme);
   } catch {}
-  return undefined;
+  window.dispatchEvent(new Event(themeEventName));
 }
 
 export default function ThemeSwitch() {
   const light = useSyncExternalStore(subscribe, () => document.documentElement.dataset.theme === 'light', () => false);
-
-  useEffect(() => {
-    const saved = readStoredTheme();
-    if (saved && document.documentElement.dataset.theme !== saved) {
-      document.documentElement.dataset.theme = saved;
-      window.dispatchEvent(new Event(eventName));
-    }
-  }, []);
+  const label = light ? 'Dark mode' : 'Light mode';
 
   return (
     <Button
@@ -42,17 +44,11 @@ export default function ThemeSwitch() {
       size="sm"
       aria-pressed={light}
       aria-label="Light theme"
-      onClick={() => {
-        const next = light ? 'dark' : 'light';
-        document.documentElement.dataset.theme = next;
-        try {
-          localStorage.setItem(storageKey, next);
-        } catch {}
-        window.dispatchEvent(new Event(eventName));
-      }}
+      title={'Switch to ' + label.toLowerCase()}
+      onClick={() => applyTheme(light ? 'dark' : 'light')}
     >
       {light ? <Moon className="size-3.5 text-indigo-500" /> : <Sun className="size-3.5 text-indigo-300" />}
-      <span>{light ? 'Dark mode' : 'Light mode'}</span>
+      <span className="hidden sm:inline">{label}</span>
     </Button>
   );
 }
