@@ -17,6 +17,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Trash2,
   ShieldCheck,
   UploadCloud,
   X,
@@ -26,7 +27,9 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Progress } from '@/components/ui/progress';
+import { formatBytes, formatDuration } from '@/lib/format';
 import { cn } from '@/lib/utils';
+import { filesFromDrop } from './dropped-files';
 import ShareTools from './share-tools';
 import LocalHistory from './local-history';
 
@@ -64,17 +67,8 @@ function currentStepIndex(phase?: Snapshot['phase']) {
   return 3;
 }
 
-export function formatBytes(bytes: number) {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
-  const index = bytes > 0 ? Math.min(units.length - 1, Math.floor(Math.log10(bytes) / 3)) : 0;
-  return new Intl.NumberFormat(undefined, { maximumFractionDigits: index ? 1 : 0 }).format(bytes / (1000 ** index)) + ' ' + units[index];
-}
-
-function formatDuration(seconds: number) {
-  if (seconds < 60) return Math.ceil(seconds) + ' sec';
-  if (seconds < 3600) return Math.ceil(seconds / 60) + ' min';
-  return (seconds / 3600).toFixed(1) + ' hr';
-}
+const MAX_FILES = 100;
+const fileKey = (file: File) => `${file.webkitRelativePath || file.name}:${file.size}:${file.lastModified}`;
 
 function signalBase() {
   const configured = process.env.NEXT_PUBLIC_SIGNAL_URL;
@@ -148,17 +142,16 @@ export default function Workspace() {
   function addFiles(selection: FileList | File[]) {
     const list = Array.from(selection);
     if (!list.length) return;
-    const keyOf = (file: File) => `${file.webkitRelativePath || file.name}:${file.size}:${file.lastModified}`;
-    const seen = new Set(files.map(keyOf));
+    const seen = new Set(files.map(fileKey));
     const unique = list.filter((file) => {
-      const key = keyOf(file);
+      const key = fileKey(file);
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     });
     const combined = [...files, ...unique];
-    setFiles(combined.slice(0, 100));
-    if (combined.length > 100) setMessage('One transfer can include up to 100 files.');
+    setFiles(combined.slice(0, MAX_FILES));
+    if (combined.length > MAX_FILES) setMessage(`One transfer can include up to ${MAX_FILES} files.`);
     else if (unique.length < list.length) setMessage('Skipped duplicate files already in this transfer.');
     else setMessage('');
   }
@@ -272,6 +265,29 @@ export default function Workspace() {
     availableStorage !== undefined &&
     selectedSize > 0 &&
     availableStorage < selectedSize * (!directorySave && selected.length === 1 && snapshot?.resumable ? 2 : 1);
+  const percent = snapshot?.total ? Math.min(100, Math.floor((snapshot.bytes * 100) / snapshot.total)) : 0;
+  const tabStatus =
+    phase === 'running'
+      ? `${percent}% ${snapshot?.paused ? 'paused' : role === 'sender' ? 'sent' : 'received'}`
+      : phase === 'approval'
+        ? 'Recipient waiting'
+        : phase === 'compare'
+          ? 'Verify code'
+          : phase === 'complete'
+            ? 'Verified'
+            : phase === 'failed'
+              ? 'Interrupted'
+              : undefined;
+
+  // Mirror progress in the tab title so a background transfer can be followed from the tab strip.
+  useEffect(() => {
+    if (!tabStatus) return;
+    const original = document.title;
+    document.title = tabStatus + ' · ' + original;
+    return () => {
+      document.title = original;
+    };
+  }, [tabStatus]);
 
   return (
     <div className="workspace space-y-6">
@@ -351,7 +367,10 @@ export default function Workspace() {
                 onDrop={(event) => {
                   event.preventDefault();
                   setDragging(false);
-                  if (!busy) addFiles(event.dataTransfer.files);
+                  if (busy) return;
+                  filesFromDrop(event.dataTransfer, MAX_FILES)
+                    .then(addFiles)
+                    .catch(() => setMessage('Some dropped items could not be read. Try the file or folder picker.'));
                 }}
               >
                 <div className="mx-auto mb-3 flex size-10 items-center justify-center rounded-full border border-border bg-secondary text-accent-foreground">
@@ -394,22 +413,38 @@ export default function Workspace() {
                     />
                   </div>
                 </div>
-                <p className="mt-3 text-xs text-muted-foreground">Or drag files anywhere into this box.</p>
+                <p className="mt-3 text-xs text-muted-foreground">Or drag files or a whole folder into this box.</p>
               </div>
 
               {files.length > 0 && (
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between rounded-lg border border-border bg-secondary/50 px-3.5 py-2.5 text-sm font-medium tabular-nums">
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-secondary/50 px-3.5 py-2 text-sm font-medium tabular-nums">
                     <span>
                       {files.length} {files.length === 1 ? 'file' : 'files'} ready
                     </span>
-                    <Badge variant="secondary" className="font-mono">
-                      {formatBytes(total)}
-                    </Badge>
+                    <div className="flex items-center gap-2">
+                      <Badge variant="secondary" className="font-mono">
+                        {formatBytes(total)}
+                      </Badge>
+                      {files.length > 1 && (
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          disabled={busy}
+                          onClick={() => {
+                            setFiles([]);
+                            setMessage('');
+                          }}
+                        >
+                          <Trash2 className="size-3.5" />
+                          Clear all
+                        </Button>
+                      )}
+                    </div>
                   </div>
                   <ul className="max-h-60 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-background/50" aria-label="Selected files">
                     {files.map((file, index) => (
-                      <li key={file.name + '-' + index} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
+                      <li key={fileKey(file)} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
                         <div className="flex min-w-0 items-center gap-2.5">
                           <FileIcon className="size-4 shrink-0 text-muted-foreground" />
                           <span className="truncate font-medium">{file.webkitRelativePath || file.name}</span>
@@ -419,9 +454,9 @@ export default function Workspace() {
                           <Button
                             variant="ghost"
                             size="sm"
-                            aria-label={'Remove ' + file.name}
+                            aria-label={'Remove ' + (file.webkitRelativePath || file.name)}
                             disabled={busy}
-                            onClick={() => setFiles(files.filter((_, position) => position !== index))}
+                            onClick={() => setFiles((previous) => previous.filter((_, position) => position !== index))}
                           >
                             <X className="size-3.5" />
                             <span className="sr-only sm:not-sr-only">Remove</span>

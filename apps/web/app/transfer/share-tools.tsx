@@ -13,6 +13,9 @@ export default function ShareTools({ invite, expiresAt }: { invite: string; expi
   const [copied, setCopied] = useState(false);
   const [message, setMessage] = useState('');
   const canvas = useRef<HTMLCanvasElement>(null);
+  const copiedTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+
+  useEffect(() => () => clearTimeout(copiedTimer.current), []);
 
   useEffect(() => {
     if (!showQr) return;
@@ -34,7 +37,8 @@ export default function ShareTools({ invite, expiresAt }: { invite: string; expi
       await navigator.clipboard.writeText(invite);
       setCopied(true);
       setMessage('Invitation copied.');
-      setTimeout(() => setCopied(false), 2000);
+      clearTimeout(copiedTimer.current);
+      copiedTimer.current = setTimeout(() => setCopied(false), 2000);
     } catch {
       setMessage('Select the invitation link to copy it.');
     }
@@ -68,7 +72,7 @@ export default function ShareTools({ invite, expiresAt }: { invite: string; expi
         <div className="flex flex-wrap gap-2.5">
           <Button onClick={copy}>
             {copied ? <Check /> : <Copy />}
-            Copy invitation
+            {copied ? 'Copied' : 'Copy invitation'}
           </Button>
           <Button variant="secondary" onClick={share}>
             <Share2 />

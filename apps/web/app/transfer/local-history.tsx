@@ -4,6 +4,7 @@ import { useState, useSyncExternalStore } from 'react';
 import { History, Trash2 } from 'lucide-react';
 import { Alert } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
+import { formatBytes } from '@/lib/format';
 
 type Summary = { date: number; count: number; bytes: number };
 const key = 'senduncut:history:v1';
@@ -97,7 +98,9 @@ export default function LocalHistory({ result }: { result?: Omit<Summary, 'date'
                   <span>
                     {record.count} {record.count === 1 ? 'file' : 'files'}
                   </span>
-                  <span className="font-mono text-foreground">{record.bytes.toLocaleString()} bytes</span>
+                  <span className="font-mono text-foreground" title={record.bytes.toLocaleString() + ' bytes'}>
+                    {formatBytes(record.bytes)}
+                  </span>
                 </div>
               </li>
             ))}
