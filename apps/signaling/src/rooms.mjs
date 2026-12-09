@@ -45,8 +45,10 @@ export function roomStore({ maxRooms = 500, idleMs = 30 * 60_000, maxAgeMs = 24 
     touch(room) { room.touched = now(); },
     join(room, role, secret, reconnect) {
       const peer = room[role];
-      if (peer.socket || (role === 'receiver' && !reconnect && !room.sender.socket)) return;
-      if (reconnect) return matches(secret, peer.reconnect) ? { peer } : undefined;
+      // A valid reconnect token may take over from a socket the server has not yet noticed is dead
+      // (network switch, sleeping laptop). Without that token a live connection is never replaced.
+      if (reconnect) return matches(secret, peer.reconnect) ? { peer, stale: peer.socket } : undefined;
+      if (peer.socket || (role === 'receiver' && !room.sender.socket)) return;
       if (!matches(secret, peer.join)) return;
       const issued = identifier(32);
       peer.join = undefined;

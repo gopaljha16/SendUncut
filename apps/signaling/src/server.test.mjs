@@ -127,11 +127,18 @@ test('signaling checks origins, one-time roles, approval and negotiation order',
   const wrongOrder = receive(reconnect);
   send(reconnect, { type: 'OFFER', description: { type: 'offer', sdp: 'wrong role' } });
   assert.equal((await wrongOrder).type, 'ERROR');
+  // The server may still hold a dead socket after a network switch: a valid reconnect replaces it.
+  const staleClosed = once(reconnect, 'close');
+  const takeover = await connect();
+  assert.equal((await join(takeover, 'receiver', receiverJoin.reconnectToken, 'RECONNECT')).type, 'JOINED');
+  await staleClosed;
+  const stolen = await connect();
+  assert.equal((await join(stolen, 'receiver', '0'.repeat(64), 'RECONNECT')).type, 'ERROR');
   const closed = once(sender, 'close');
   send(sender, { type: 'LEAVE', outcome: 'failed' });
   await closed;
   await app.close();
-  assert.deepEqual(reports, [{ created: 1, approved: 1, complete: 0, failed: 1, canceled: 0, deniedJoins: 2 }]);
+  assert.deepEqual(reports, [{ created: 1, approved: 1, complete: 0, failed: 1, canceled: 0, deniedJoins: 3 }]);
 });
 
 test('signaling limits concurrent WebSocket connections per IP', { timeout: 15_000 }, async (t) => {

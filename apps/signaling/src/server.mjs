@@ -157,6 +157,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
         room = target;
         role = message.role;
         join.peer.socket = socket;
+        join.stale?.close(1000, 'Replaced by a newer connection');
         clearTimeout(deadline);
         rooms.touch(room);
         if (reconnect && room.approved) room.negotiation = 'offer';
