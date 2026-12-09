@@ -2,6 +2,7 @@ import { BATCH_BYTES, FALLBACK_BYTES, type Entry } from '@senduncut/protocol';
 
 export { FALLBACK_BYTES };
 
+// write() must finish with the bytes before resolving: the caller then hands the buffer to the hash worker.
 export type Destination = { prefix?: File; savedFile?(): Promise<File>; write(bytes: Uint8Array<ArrayBuffer>): Promise<void>; close(): Promise<void>; abort(): Promise<void> };
 export type OpenDestination = (entry: Entry) => Promise<Destination>;
 type PickerWindow = Window & {
@@ -54,11 +55,18 @@ export async function chooseDestination(entries: Entry[], useDownload: boolean, 
     const total = entries.reduce((sum, entry) => sum + entry.size, 0);
     if (total > FALLBACK_BYTES) throw new Error('Use a desktop browser with direct disk saving for this transfer.');
     return async (entry) => {
-      const chunks: Uint8Array<ArrayBuffer>[] = [];
+      // The session transfers each written buffer to the hash worker right after write()
+      // resolves, which detaches it. Copy into a Blob now so the download keeps the bytes.
+      const parts: Blob[] = [];
       return {
-        async write(bytes) { chunks.push(bytes); },
-        async close() { onDownload(entry, new Blob(chunks, { type: 'application/octet-stream' })); chunks.length = 0; },
-        async abort() { chunks.length = 0; },
+        async write(bytes) { parts.push(new Blob([bytes])); },
+        async close() {
+          const blob = new Blob(parts, { type: 'application/octet-stream' });
+          parts.length = 0;
+          if (blob.size !== entry.size) throw new Error('The prepared download is incomplete. Start a new transfer.');
+          onDownload(entry, blob);
+        },
+        async abort() { parts.length = 0; },
       };
     };
   }
