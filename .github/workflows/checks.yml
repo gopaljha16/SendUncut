@@ -28,6 +28,7 @@ jobs:
       - run: pnpm test:reliability
       - run: pnpm test:download
       - run: pnpm test:experience
+      - run: pnpm test:resume
       - run: pnpm test:transfer
         env:
           TRANSFER_TEST_TLS: "1"

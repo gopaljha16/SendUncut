@@ -23,9 +23,11 @@ test('single-file checkpoints survive reload and reject a different source', { t
   const sender = await browser.newPage();
   const receiver = await browser.newPage();
   await receiver.addInitScript(() => {
-    window.showSaveFilePicker = async () => {
+    const pick = async () => {
       const handle = await (await navigator.storage.getDirectory()).getFileHandle('checkpoint.bin', { create: true });
       return {
+        name: 'checkpoint.bin',
+        requestPermission: async () => 'granted',
         getFile: () => handle.getFile(),
         async createWritable(options) {
           const stream = await handle.createWritable(options);
@@ -40,6 +42,13 @@ test('single-file checkpoints survive reload and reject a different source', { t
         },
       };
     };
+    // Real browsers empty the chosen file in the save picker, so continuing must go through the open picker.
+    window.showSaveFilePicker = async () => {
+      const stream = await (await (await navigator.storage.getDirectory()).getFileHandle('checkpoint.bin', { create: true })).createWritable();
+      await stream.close();
+      return pick();
+    };
+    window.showOpenFilePicker = async () => [await pick()];
   });
   const original = randomBytes(20 * 1024 * 1024 + 7);
   const pair = async (bytes) => {
@@ -52,6 +61,7 @@ test('single-file checkpoints survive reload and reject a different source', { t
     for (const page of [sender, receiver]) await page.getByRole('button', { name: 'Codes match' }).click();
   };
   const save = () => receiver.getByRole('button', { name: 'Save with checkpoints' }).click();
+  const resume = () => receiver.getByRole('button', { name: 'Continue a partial file' }).click();
   const saved = () => receiver.evaluate(async () => {
     const handle = await (await navigator.storage.getDirectory()).getFileHandle('checkpoint.bin');
     const file = await handle.getFile();
@@ -67,7 +77,7 @@ test('single-file checkpoints survive reload and reject a different source', { t
   const altered = Buffer.from(original);
   altered[0] ^= 1;
   await pair(altered);
-  await save();
+  await resume();
   await Promise.all([
     sender.getByText('The saved partial file differs from the source.', { exact: true }).waitFor(),
     receiver.getByText(/saved partial file differs from the source/i).waitFor(),
@@ -77,18 +87,18 @@ test('single-file checkpoints survive reload and reject a different source', { t
     await receiver.reload();
     await pair(original);
     await receiver.evaluate((name) => { window.diskFailure = name; }, failure);
-    await save();
+    await resume();
     await receiver.getByRole('alert').filter({ hasText: message }).waitFor();
     assert.deepEqual(await saved(), partial);
   }
   await receiver.reload();
   await pair(original);
-  await save();
+  await resume();
   await receiver.getByRole('button', { name: 'Cancel transfer' }).click();
   await Promise.all([sender, receiver].map((page) => page.getByRole('heading', { name: 'Transfer canceled' }).waitFor()));
   await receiver.reload();
   await pair(original);
-  await save();
+  await resume();
   await receiver.getByRole('button', { name: 'Pause transfer' }).click();
   await sender.getByRole('heading', { name: 'Transfer paused' }).waitFor();
   await app.close();

@@ -112,7 +112,7 @@ export default function Workspace() {
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [keepAwake, setKeepAwake] = useState(false);
-  const [saveCapability, setSaveCapability] = useState({ single: false, folder: false, downloadLimit: 0 });
+  const [saveCapability, setSaveCapability] = useState({ single: false, folder: false, partial: false, downloadLimit: 0 });
   const usedInvitation = useSyncExternalStore(subscribeHash, joinedBefore, () => false) && !fragment && !snapshot && !role;
   const [excluded, setExcluded] = useState(() => new Set<number>());
   const active = snapshot && !['complete', 'failed', 'canceled'].includes(snapshot.phase);
@@ -262,13 +262,15 @@ export default function Workspace() {
       saveModule.current = save;
       const session = new engine.TransferSession(nextRole, signalBase(), (state) => {
         if (state.phase === 'select-save') {
-          setSaveCapability({ single: save.canSaveToDisk(1), folder: save.canSaveToDisk(2), downloadLimit: save.FALLBACK_BYTES });
+          setSaveCapability({ single: save.canSaveToDisk(1), folder: save.canSaveToDisk(2), partial: save.canContinuePartialFile(), downloadLimit: save.FALLBACK_BYTES });
         }
         if (nextRole === 'receiver' && state.phase === 'waiting') {
           // The invitation works once. Keep it in the address until then so a failed join can be retried.
           history.replaceState(history.state, '', location.pathname);
           rememberJoined(true);
         }
+        // A disposed session may still report late changes; they must not reach a newer one.
+        if (current.current !== session) return;
         if (state.phase === 'complete' || state.phase === 'canceled') rememberJoined(false);
         setSnapshot(state);
       });
@@ -281,13 +283,13 @@ export default function Workspace() {
     }
   }
 
-  async function chooseSave(useDownload: boolean, resumable = false) {
+  async function chooseSave(useDownload: boolean, resumable = false, partial = false) {
     if (!snapshot || !saveModule.current || busy || !selected.length) return;
     setBusy(true);
     setMessage('');
     try {
       const open = resumable
-        ? await saveModule.current.chooseResumableDestination(selected[0])
+        ? await saveModule.current.chooseResumableDestination(selected[0], partial)
         : await saveModule.current.chooseDestination(selected, useDownload, (entry, blob) => {
             const url = URL.createObjectURL(blob);
             objectUrls.current.push(url);
@@ -323,7 +325,7 @@ export default function Workspace() {
     }
   }
 
-  function reset(keepFiles = false) {
+  const reset = useCallback((keepFiles = false) => {
     current.current?.dispose();
     current.current = null;
     objectUrls.current.splice(0).forEach((url) => URL.revokeObjectURL(url));
@@ -334,13 +336,24 @@ export default function Workspace() {
     setRole(undefined);
     setMessage('');
     rememberJoined(false);
-  }
+  }, []);
+
+  // A new invitation can be opened in a tab that still shows the result of an earlier transfer.
+  useEffect(() => {
+    const open = () => {
+      if (current.current && !active && location.hash.length > 1) reset();
+    };
+    window.addEventListener('hashchange', open);
+    return () => window.removeEventListener('hashchange', open);
+  }, [active, reset]);
 
   const total = files.reduce((sum, file) => sum + file.size, 0);
   const selected = snapshot?.entries.filter(({ id }) => !excluded.has(id)) ?? [];
   const directorySave = selected.length > 1 || selected.some((entry) => entry.folders?.length);
   const diskSave = directorySave ? saveCapability.folder : saveCapability.single;
+  const canCheckpoint = selected.length === 1 && !directorySave && saveCapability.single && Boolean(snapshot?.resumable);
   const selectedSize = selected.reduce((sum, file) => sum + file.size, 0);
+  const suggestCheckpoints = canCheckpoint && selectedSize >= 1_000_000_000;
   const fileTotal = snapshot?.entries.length ?? 0;
   const phase = snapshot?.phase;
   const canShare = role === 'sender' && (phase === 'waiting' || phase === 'approval');
@@ -447,7 +460,7 @@ export default function Workspace() {
               <div className="space-y-1.5">
                 <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">Send original files</h1>
                 <p className="text-sm text-muted-foreground leading-relaxed">
-                  Keep both tabs open until the transfer finishes. After a refresh, create a new invitation. A recipient using checkpoint saving can continue a single file from its last saved checkpoint.
+                  Keep both tabs open until the transfer finishes. If it stops, create a new invitation: the recipient can skip files already saved in a folder, or continue a single file saved with checkpoints.
                 </p>
               </div>
 
@@ -589,9 +602,16 @@ export default function Workspace() {
               <AlertTriangle />
               <span>
                 {snapshot.connection === 'reconnecting'
-                  ? 'Trying to restore the direct connection.'
+                  ? 'The connection dropped. Keep both tabs open: the transfer continues by itself if the connection returns within 10 minutes.'
                   : 'Reconnecting to the invitation service.'}
               </span>
+            </Alert>
+          )}
+
+          {active && snapshot.checking && (
+            <Alert role="status">
+              <Loader2 className="animate-spin" />
+              <span>Checking files that are already saved. Large files can take a few minutes.</span>
             </Alert>
           )}
 
@@ -680,13 +700,24 @@ export default function Workspace() {
                 <p className="text-sm text-muted-foreground">Select at least one file to continue.</p>
               ) : diskSave ? (
                 <div className="flex flex-wrap gap-3">
-                  <Button size="lg" disabled={busy} onClick={() => chooseSave(false)}>
+                  <Button size="lg" variant={suggestCheckpoints ? 'secondary' : 'default'} disabled={busy} onClick={() => chooseSave(false)}>
                     <HardDriveDownload />
                     {directorySave ? 'Choose destination folder' : 'Choose save location'}
                   </Button>
-                  {selected.length === 1 && !directorySave && snapshot.resumable && (
-                    <Button size="lg" variant="secondary" disabled={busy} onClick={() => chooseSave(false, true)}>
+                  {canCheckpoint && (
+                    <Button
+                      size="lg"
+                      className={cn(suggestCheckpoints && '-order-1')}
+                      variant={suggestCheckpoints ? 'default' : 'secondary'}
+                      disabled={busy}
+                      onClick={() => chooseSave(false, true)}
+                    >
                       Save with checkpoints
+                    </Button>
+                  )}
+                  {canCheckpoint && saveCapability.partial && (
+                    <Button size="lg" variant="outline" disabled={busy} onClick={() => chooseSave(false, true, true)}>
+                      Continue a partial file
                     </Button>
                   )}
                 </div>
@@ -703,9 +734,14 @@ export default function Workspace() {
                   </span>
                 </Alert>
               )}
-              {selected.length === 1 && !directorySave && diskSave && snapshot.resumable && (
+              {canCheckpoint && (
                 <p className="text-xs text-muted-foreground leading-relaxed">
-                  Choose an empty file or your previous partial download. If either tab closes, use a fresh invitation and select the same file here. Keep it until both people see Transfer verified. Checking a large file can take time.
+                  Checkpoints keep partial progress on disk. If the transfer stops, open a new invitation and choose <strong>Continue a partial file</strong>. Do not pick the partial file in a normal save window, because the browser empties it.
+                </p>
+              )}
+              {directorySave && diskSave && (
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  Continuing an earlier transfer? Choose the same folder. Files that already match are checked and skipped.
                 </p>
               )}
               {diskSave && selectedSize >= 1_000_000_000 && (

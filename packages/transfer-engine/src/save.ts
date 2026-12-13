@@ -3,25 +3,64 @@ import { BATCH_BYTES, FALLBACK_BYTES, type Entry } from '@senduncut/protocol';
 export { FALLBACK_BYTES };
 
 // write() must finish with the bytes before resolving: the caller then hands the buffer to the hash worker.
-export type Destination = { prefix?: File; savedFile?(): Promise<File>; write(bytes: Uint8Array<ArrayBuffer>): Promise<void>; close(): Promise<void>; abort(): Promise<void> };
-export type OpenDestination = (entry: Entry) => Promise<Destination>;
+export type Destination = {
+  /** Bytes that are already on disk. Both browsers hash them before the transfer continues after them. */
+  prefix?: File;
+  /** The existing file is only a guess: if its bytes differ, open a new file instead of failing. */
+  restartable?: boolean;
+  savedFile?(): Promise<File>;
+  write(bytes: Uint8Array<ArrayBuffer>): Promise<void>;
+  close(): Promise<void>;
+  abort(): Promise<void>;
+  /** Commits what has arrived so far, so that a later transfer can continue from it. */
+  keep?(): Promise<void>;
+};
+export type OpenDestination = (entry: Entry, options?: { resume?: boolean }) => Promise<Destination>;
 type PickerWindow = Window & {
   showSaveFilePicker?: (settings: { suggestedName: string }) => Promise<FileSystemFileHandle>;
+  showOpenFilePicker?: (settings: { multiple: boolean }) => Promise<FileSystemFileHandle[]>;
   showDirectoryPicker?: (settings: { mode: 'readwrite' }) => Promise<FileSystemDirectoryHandle>;
 };
 
-export async function chooseResumableDestination(entry: Entry): Promise<OpenDestination> {
-  const handle = await (window as PickerWindow).showSaveFilePicker!({ suggestedName: entry.name });
+type PermissionHandle = FileSystemFileHandle & { requestPermission?(settings: { mode: 'readwrite' }): Promise<PermissionState> };
+let partialAwaitingPermission: PermissionHandle | undefined;
+
+/** Picks a partial file. The save picker cannot be used for this because it empties the file that is chosen. */
+async function choosePartialFile() {
+  const handle = partialAwaitingPermission ??
+    (await (window as PickerWindow).showOpenFilePicker!({ multiple: false }))[0] as PermissionHandle;
+  partialAwaitingPermission = undefined;
+  try {
+    if ((await handle.requestPermission?.({ mode: 'readwrite' }) ?? 'granted') !== 'granted') {
+      throw new Error('Allow changes to the partial file so the transfer can continue it.');
+    }
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === 'SecurityError')) throw error;
+    // The click that opened the picker no longer counts. The next click asks for the same file.
+    partialAwaitingPermission = handle;
+    throw new Error('Press “Continue a partial file” once more to allow changes to ' + handle.name + '.');
+  }
+  return handle;
+}
+
+export function canContinuePartialFile() {
+  return Boolean((window as PickerWindow).showOpenFilePicker);
+}
+
+export async function chooseResumableDestination(entry: Entry, partial = false): Promise<OpenDestination> {
+  const handle = partial ? await choosePartialFile()
+    : await (window as PickerWindow).showSaveFilePicker!({ suggestedName: entry.name });
   return async () => {
     const settings = { keepExistingData: true, mode: 'exclusive' };
     let writer = await handle.createWritable(settings);
     try {
       const prefix = await handle.getFile();
       if (prefix.size > entry.size || (prefix.size !== entry.size && prefix.size % BATCH_BYTES !== 0)) {
-        throw new Error('Choose the saved partial file from this transfer or an empty destination.');
+        throw new Error('That file is not a partial copy from this transfer. Choose the partial file or save to a new one.');
       }
       let position = prefix.size;
       let checkpoint = position;
+      let stopped = false;
       await writer.seek(position);
       return {
         prefix, savedFile: () => handle.getFile(),
@@ -32,16 +71,40 @@ export async function chooseResumableDestination(entry: Entry): Promise<OpenDest
           if (position < entry.size && position - checkpoint >= Math.max(8 * BATCH_BYTES, checkpoint / 2)) {
             await writer.close();
             writer = await handle.createWritable(settings);
+            if (stopped) return writer.abort();
             if ((await handle.getFile()).size !== position) throw new Error('The destination changed between checkpoints.');
             await writer.seek(position);
             checkpoint = position;
           }
         },
         close: () => writer.close(),
-        abort: () => writer.abort(),
+        abort() { stopped = true; return writer.abort(); },
+        keep() { stopped = true; return writer.close(); },
       };
     } catch (error) { await writer.abort(); throw error; }
   };
+}
+
+/** Browsers refuse a few names, such as shortcut files, with a TypeError. Adjust those instead of failing the transfer. */
+async function allowedName(parent: FileSystemDirectoryHandle, name: string) {
+  for (const candidate of [name, '_' + name, name + '.file']) {
+    try {
+      await parent.getFileHandle(candidate);
+      return candidate;
+    } catch (error) {
+      if (!(error instanceof TypeError)) return candidate;
+    }
+  }
+  return 'received-file';
+}
+
+async function openFolder(parent: FileSystemDirectoryHandle, name: string) {
+  try {
+    return await parent.getDirectoryHandle(name, { create: true });
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    return parent.getDirectoryHandle('_' + name, { create: true });
+  }
 }
 
 export function canSaveToDisk(count: number) {
@@ -77,21 +140,47 @@ export async function chooseDestination(entries: Entry[], useDownload: boolean, 
   }
   if (useDirectory && picker.showDirectoryPicker) {
     const directory = await picker.showDirectoryPicker({ mode: 'readwrite' });
-    return async (entry) => {
+    // Files written by this transfer. Two selected files can share a path, and neither may stand in for the other.
+    const taken = new Set<string>();
+    return async (entry, { resume = false } = {}) => {
       let parent = directory;
-      for (const folder of entry.folders ?? []) parent = await parent.getDirectoryHandle(folder, { create: true });
-      const extensionIndex = entry.name.lastIndexOf('.');
-      const extension = extensionIndex > 0 ? entry.name.slice(extensionIndex) : '';
-      const stem = extension ? entry.name.slice(0, extensionIndex) : entry.name;
+      const folders = entry.folders ?? [];
+      for (const folder of folders) parent = await openFolder(parent, folder);
+      const allowed = await allowedName(parent, entry.name);
+      const extensionIndex = allowed.lastIndexOf('.');
+      const extension = extensionIndex > 0 ? allowed.slice(extensionIndex) : '';
+      const stem = extension ? allowed.slice(0, extensionIndex) : allowed;
       for (let suffix = 0; suffix < 1_000; suffix++) {
-        const name = suffix ? stem + ' (' + suffix + ')' + extension : entry.name;
+        const name = suffix ? stem + ' (' + suffix + ')' + extension : allowed;
+        const path = [...folders, name].join('/').toLowerCase();
+        if (taken.has(path)) continue;
+        let existing: File | undefined;
         try {
-          await parent.getFileHandle(name);
+          existing = await (await parent.getFileHandle(name)).getFile();
         } catch (error) {
           if (error instanceof DOMException && error.name === 'TypeMismatchError') continue;
           if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error;
-          return (await parent.getFileHandle(name, { create: true })).createWritable();
         }
+        if (existing && resume && existing.size === entry.size && entry.size > 0) {
+          taken.add(path);
+          return {
+            prefix: existing, restartable: true,
+            async write() { throw new Error('This file is already complete.'); },
+            async close() {}, async abort() {},
+          };
+        }
+        // An empty file is what an interrupted save leaves behind, so it is safe to fill.
+        if (existing?.size) continue;
+        const writer = await (await parent.getFileHandle(name, { create: true })).createWritable();
+        taken.add(path);
+        return {
+          write: (bytes) => writer.write(bytes),
+          close: () => writer.close(),
+          async abort() {
+            await writer.abort();
+            if (!existing) await parent.removeEntry(name).catch(() => {});
+          },
+        };
       }
       throw new Error('Could not find an unused name in the destination folder.');
     };

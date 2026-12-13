@@ -3,7 +3,7 @@ import { chromium } from 'playwright';
 import { buildSignaling } from '../apps/signaling/src/server.mjs';
 
 /** Serves the built site and signaling together on a free port, with a browser, cleaned up after the test. */
-export async function startSite(t, options = {}) {
+export async function startSite(t, options = {}, launch = {}) {
   const { createServer } = await import('node:net');
   const port = await new Promise((done) => {
     const probe = createServer().listen(0, '127.0.0.1', () => {
@@ -14,7 +14,7 @@ export async function startSite(t, options = {}) {
   const origin = 'http://127.0.0.1:' + port;
   const server = buildSignaling({ origins: [origin], staticDir: resolve('apps/web/out'), ...options });
   await server.listen({ host: '127.0.0.1', port });
-  const browser = await chromium.launch();
+  const browser = await chromium.launch(launch);
   t.after(() => Promise.all([browser.close(), server.close()]));
   const newPage = async (setup) => {
     const context = await browser.newContext({ acceptDownloads: true });

@@ -11,7 +11,7 @@ export type Snapshot = {
   expiresAt?: number; bytes: number; total: number; completed: number; path?: 'direct' | 'relay';
   elapsedMs: number; peakBuffered: number; hashes: string[]; message?: string;
   bytesPerSecond?: number; etaSeconds?: number;
-  resumable?: boolean; paused?: boolean; pausedLocally?: boolean; connection?: 'reconnecting' | 'signaling';
+  resumable?: boolean; checking?: boolean; paused?: boolean; pausedLocally?: boolean; connection?: 'reconnecting' | 'signaling';
 };
 type Credential = { id: string; token: string; proof: string };
 type Signal = { type: string; description?: RTCSessionDescriptionInit; reconnectToken?: string };
@@ -51,6 +51,9 @@ class FailureError extends Error {
   constructor(message: string, cause: FailureCause) { super(message); this.cause = cause; }
 }
 const EXPIRED = 'The invitation expired or the other person went offline.';
+// How long a dropped connection may take to come back while both tabs stay open.
+const RECONNECT_MS = 10 * 60_000;
+const ICE_RETRY_MS = 15_000;
 const terminal = (phase: Phase) => ['complete', 'failed', 'canceled'].includes(phase);
 
 class HashWorker {
@@ -111,12 +114,15 @@ async function comparisonCode(peer: RTCPeerConnection, role: Role, credentials: 
 }
 
 function gather(peer: RTCPeerConnection) {
-  if (peer.iceGatheringState === 'complete') return Promise.resolve();
+  const hasLocalCandidate = () => /^a=candidate:/m.test(peer.localDescription?.sdp ?? '');
+  // Right after an ICE restart the state still reads "complete" from the previous round, while the new
+  // description has no candidates yet. Sending it like that would leave the other browser nothing to reach.
+  if (peer.iceGatheringState === 'complete' && hasLocalCandidate()) return Promise.resolve();
   return new Promise<void>((resolve, reject) => {
     let hasCandidate = false;
     let settleTimer: ReturnType<typeof setTimeout> | undefined;
     const deadline = setTimeout(() => {
-      if (hasCandidate || /\ba=candidate:/m.test(peer.localDescription?.sdp ?? '')) finish();
+      if (hasCandidate || hasLocalCandidate()) finish();
       else finish(new Error('Timed out gathering connection candidates.'));
     }, 18_000);
     function finish(error?: Error) {
@@ -184,6 +190,12 @@ export class TransferSession {
   private reconnectToken?: string;
   private signalFailures = 0;
   private signalReady = false;
+  private signalUrl?: URL;
+  private signalDenied = 0;
+  private signalStopped = false;
+  private lastSignal = 0;
+  private peerOnline = false;
+  private peerResumes = false;
   private dataOpened = false;
   private trustedRemoteFingerprint?: string;
   private pausedLocally = false;
@@ -284,6 +296,10 @@ export class TransferSession {
       else this.peer.ondatachannel = ({ channel }) => this.attach(channel);
       const url = new URL('/v1/signal', this.base);
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      this.signalUrl = url;
+      window.addEventListener('online', () => {
+        if (!this.signalReady || this.iceDeadline) this.reopenSignal();
+      }, { signal: this.abort.signal });
       this.openSignal(url);
     } catch (error) {
       this.fail(reason(error));
@@ -302,10 +318,14 @@ export class TransferSession {
       clearInterval(this.signalHeartbeat);
       this.signalReady = false;
       // The server removed the room on purpose, so there is nothing left to reconnect to.
-      const gone = code === 1000 && closeReason === 'Room closed';
-      if (gone || !this.reconnectToken || this.signalFailures >= 8) {
-        if (this.data?.readyState === 'open') this.update({ connection: this.iceDeadline ? 'reconnecting' : undefined });
-        else this.fail(EXPIRED, 'expired');
+      const gone = (code === 1000 && closeReason === 'Room closed') || this.signalDenied >= 3;
+      const connected = this.data?.readyState === 'open';
+      if (gone || !this.reconnectToken || (this.signalFailures >= 8 && !connected)) {
+        this.signalStopped = true;
+        if (!connected) this.fail(EXPIRED, 'expired');
+        // Without signaling a dropped connection cannot be renegotiated. An intact one carries on alone.
+        else if (this.iceDeadline) this.expectRecoveryWithin(45_000);
+        else this.update({ connection: undefined });
         return;
       }
       this.update({ connection: this.iceDeadline ? 'reconnecting' : 'signaling' });
@@ -315,10 +335,47 @@ export class TransferSession {
       }, delay + Math.random() * 350);
     };
     socket.onmessage = ({ data }) => {
+      this.lastSignal = performance.now();
       this.signalQueue = this.signalQueue.then(() => {
         if (this.signalSocket === socket) return this.handleSignal(JSON.parse(data), reconnect);
-      }).catch((error) => this.fail(reason(error)));
+      }).catch((error) => {
+        // Once files are flowing, a failed renegotiation is retried rather than ending the transfer.
+        if (!this.dataOpened || error instanceof FailureError) this.fail(reason(error), causeOf(error));
+      });
     };
+  }
+
+  /** Replaces a signaling socket that may be dead without the browser having noticed yet. */
+  private reopenSignal() {
+    if (this.finished || this.signalStopped || !this.reconnectToken || !this.signalUrl) return;
+    clearTimeout(this.signalRetry);
+    clearInterval(this.signalHeartbeat);
+    this.signalReady = false;
+    const stale = this.signalSocket;
+    this.openSignal(this.signalUrl, true);
+    stale?.close();
+  }
+
+  private expectRecoveryWithin(ms: number) {
+    clearTimeout(this.iceDeadline);
+    this.iceDeadline = setTimeout(() => this.fail('The direct connection could not recover. Start a new transfer.', 'network'), ms);
+  }
+
+  private scheduleIceRetry(delay: number) {
+    clearTimeout(this.iceRetry);
+    this.iceRetry = setTimeout(() => {
+      this.signalQueue = this.signalQueue.then(() => this.retryIce()).catch(() => {});
+      if (this.iceDeadline && !this.finished) this.scheduleIceRetry(ICE_RETRY_MS);
+    }, delay);
+  }
+
+  private async retryIce() {
+    if (!this.iceDeadline || !this.peer) return;
+    const silent = performance.now() - this.lastSignal > 25_000;
+    // An unanswered offer or a silent socket means signaling itself is stale. Joining again makes the
+    // server announce both people, which starts a fresh negotiation.
+    if (silent || this.peer.signalingState === 'have-local-offer') this.reopenSignal();
+    else if (this.peerOnline) await this.restartIce();
   }
 
   private sendSignal(value: Record<string, unknown>) {
@@ -343,10 +400,8 @@ export class TransferSession {
     }
     if (this.iceDeadline) return;
     this.update({ connection: 'reconnecting' });
-    this.iceDeadline = setTimeout(() => this.fail('The direct connection could not recover. Start a new transfer.', 'network'), 45_000);
-    this.iceRetry = setTimeout(() => {
-      this.signalQueue = this.signalQueue.then(() => this.restartIce()).catch((error) => this.fail(reason(error)));
-    }, 1_500);
+    this.expectRecoveryWithin(this.signalStopped ? 45_000 : RECONNECT_MS);
+    this.scheduleIceRetry(1_500);
   }
 
   private async sendOffer(iceRestart: boolean) {
@@ -371,6 +426,7 @@ export class TransferSession {
       case 'JOINED':
         if (message.reconnectToken && tokenPattern.test(message.reconnectToken)) this.reconnectToken = message.reconnectToken;
         this.signalFailures = 0;
+        this.signalDenied = 0;
         this.signalReady = true;
         this.update(reconnect ? { connection: this.iceDeadline ? 'reconnecting' : undefined } : { phase: 'waiting' });
         clearInterval(this.signalHeartbeat);
@@ -379,6 +435,7 @@ export class TransferSession {
         }, 20_000);
         break;
       case 'PEER_READY':
+        this.peerOnline = true;
         if (this.dataOpened) await this.restartIce();
         else if (this.role === 'sender' && this.snapshot.phase === 'connecting' && this.connectionTimer) {
           await this.sendOffer(Boolean(peer.localDescription));
@@ -396,7 +453,7 @@ export class TransferSession {
       case 'OFFER':
         if (this.role !== 'receiver' || !message.description) throw new Error('Invalid connection offer.');
         if (this.trustedRemoteFingerprint && fingerprint(message.description) !== this.trustedRemoteFingerprint) {
-          throw new Error('The peer identity changed during reconnection.');
+          throw new FailureError('The peer identity changed during reconnection.', 'other');
         }
         await peer.setRemoteDescription(message.description);
         await peer.setLocalDescription(await peer.createAnswer());
@@ -406,15 +463,16 @@ export class TransferSession {
       case 'ANSWER':
         if (this.role !== 'sender' || !message.description) throw new Error('Invalid connection answer.');
         if (this.trustedRemoteFingerprint && fingerprint(message.description) !== this.trustedRemoteFingerprint) {
-          throw new Error('The peer identity changed during reconnection.');
+          throw new FailureError('The peer identity changed during reconnection.', 'other');
         }
         await peer.setRemoteDescription(message.description);
         break;
       case 'PEER_OFFLINE':
+        this.peerOnline = false;
         if (!this.dataOpened) this.update({ connection: 'signaling' });
         break;
       case 'ERROR':
-        if (reconnect) break;
+        if (reconnect) { this.signalDenied++; break; }
         throw new Error('This invitation could not be opened.');
     }
   }
@@ -480,7 +538,7 @@ export class TransferSession {
     if (this.snapshot.phase !== 'compare' || !this.snapshot.code || this.snapshot.approvedLocally) return;
     try {
       this.update({ approvedLocally: true });
-      this.sendControl('HELLO', { resumable: true, maxCredit: MAX_CREDIT_BYTES });
+      this.sendControl('HELLO', { resumable: true, resumeFiles: true, maxCredit: MAX_CREDIT_BYTES });
       this.tryPair();
     } catch (error) { this.fail(reason(error)); }
   }
@@ -504,7 +562,7 @@ export class TransferSession {
     let selected: Entry[];
     try {
       selected = this.selectEntries(ids, false);
-      const writer = await openDestination(selected[0]);
+      const writer = await openDestination(selected[0], { resume: this.peerResumes });
       if (this.finished) {
         await writer.abort();
         return;
@@ -519,7 +577,7 @@ export class TransferSession {
       this.acknowledged = offset;
       this.started = performance.now();
       this.update({ phase: 'running', bytes: offset });
-      this.sendControl('ACCEPT', { credit: this.receiveCredit, ids, offset, proof });
+      this.sendControl('ACCEPT', { credit: this.receiveCredit, ids, offset, proof, restartable: writer.restartable });
     } catch (error) {
       this.openDestination = undefined;
       await this.writer?.abort().catch(() => {});
@@ -535,14 +593,53 @@ export class TransferSession {
     }
   }
 
-  private async prepareReceiver() {
+  /** Opens the next file. The result tells the sender how much of it is already saved, if anything. */
+  private async prepareReceiver(resume = this.peerResumes) {
     if (!this.openDestination || !this.entry) throw new Error('A file destination is missing.');
-    const writer = await this.openDestination(this.entry);
+    const writer = await this.openDestination(this.entry, { resume });
     if (this.finished) {
       await writer.abort();
       return;
     }
     this.writer = writer;
+    const offset = writer.prefix?.size;
+    if (!offset) return;
+    const proof = await this.hashPrefix(writer.prefix!, offset);
+    this.acknowledged = offset;
+    this.skip(offset);
+    return { offset, proof, restartable: writer.restartable };
+  }
+
+  /** Counts bytes that did not cross the network, without letting them distort the measured speed. */
+  private skip(bytes: number) {
+    this.speedSamples = [];
+    this.update({ bytes: this.snapshot.bytes + bytes, bytesPerSecond: undefined, etaSeconds: undefined });
+  }
+
+  /** Sender: continue after bytes the recipient already has, once their hash matches the source. */
+  private async continueAfter(message: Control) {
+    const file = this.files[this.fileIndex];
+    const offset = message.offset === undefined ? 0 : message.offset;
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > file.size ||
+        (offset !== file.size && offset % BATCH_BYTES !== 0)) throw new Error('Invalid checkpoint offset.');
+    if (!offset) return true;
+    const restartable = message.restartable === true;
+    if ((this.files.length !== 1 && !restartable) || typeof message.proof !== 'string' || !sha256Pattern.test(message.proof)) {
+      throw new Error('Invalid checkpoint proof.');
+    }
+    if (await this.hashPrefix(file, offset) === message.proof) {
+      this.sent = this.acknowledged = offset;
+      return true;
+    }
+    if (restartable) {
+      await this.integrity().process('digest');
+      this.sendControl('RESTART', { id: this.entry.id });
+      return true;
+    }
+    try { if (this.data?.readyState === 'open') this.sendControl('CHECKPOINT_MISMATCH'); } catch {}
+    this.update({ phase: 'failed', message: 'The saved partial file differs from the source.' });
+    setTimeout(() => this.teardown(), 150);
+    return false;
   }
 
   private integrity() {
@@ -569,13 +666,18 @@ export class TransferSession {
 
   private async hashPrefix(file: File, length: number) {
     await this.hashTail;
-    for (let offset = 0; offset < length; offset += BATCH_BYTES) {
-      if (this.finished) throw new Error('Transfer stopped.');
-      const block = await file.slice(offset, Math.min(length, offset + BATCH_BYTES)).arrayBuffer();
-      if (this.finished) throw new Error('Transfer stopped.');
-      await this.integrity().process(block);
+    this.update({ checking: true });
+    try {
+      for (let offset = 0; offset < length; offset += BATCH_BYTES) {
+        if (this.finished) throw new Error('Transfer stopped.');
+        const block = await file.slice(offset, Math.min(length, offset + BATCH_BYTES)).arrayBuffer();
+        if (this.finished) throw new Error('Transfer stopped.');
+        await this.integrity().process(block);
+      }
+      return await this.integrity().process('prefix');
+    } finally {
+      if (!this.finished) this.update({ checking: false });
     }
-    return this.integrity().process('prefix');
   }
 
   private trackBuffer(bytes: number) {
@@ -613,7 +715,7 @@ export class TransferSession {
     for (let cursor = 0; cursor < bytes.byteLength; cursor += chunkLimit) {
       const frame = encodeChunk(entry.id, this.sent + cursor, bytes.subarray(cursor, cursor + chunkLimit));
       if (data.bufferedAmount + frame.byteLength > this.sendCredit) {
-        await waitForDrain(data, this.abort.signal, () => Boolean(this.snapshot.paused));
+        await waitForDrain(data, this.abort.signal, () => Boolean(this.snapshot.paused || this.iceDeadline));
       }
       if (this.finished) return;
       data.send(frame);
@@ -680,6 +782,7 @@ export class TransferSession {
         message.maxCredit >= CREDIT_BYTES && message.maxCredit <= MAX_CREDIT_BYTES && message.maxCredit % BATCH_BYTES === 0
         ? message.maxCredit : CREDIT_BYTES;
       this.receiveCredit = Math.min(MAX_CREDIT_BYTES, peerMaxCredit);
+      this.peerResumes = message.resumeFiles === true;
       this.update({ resumable: message.resumable === true });
       this.tryPair();
       return;
@@ -697,23 +800,9 @@ export class TransferSession {
       }
       this.sendCredit = message.credit;
       this.files = this.selectEntries(message.ids).map((entry) => this.files[entry.id]);
-      const offset = message.offset === undefined ? 0 : message.offset;
-      if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0 || offset > this.files[0].size ||
-          (offset !== this.files[0].size && offset % BATCH_BYTES !== 0)) throw new Error('Invalid checkpoint offset.');
-      if (offset) {
-        if (this.files.length !== 1 || !this.snapshot.resumable || typeof message.proof !== 'string' ||
-            !sha256Pattern.test(message.proof)) throw new Error('Invalid checkpoint proof.');
-        if (await this.hashPrefix(this.files[0], offset) !== message.proof) {
-          try { if (this.data?.readyState === 'open') this.sendControl('CHECKPOINT_MISMATCH'); } catch {}
-          this.update({ phase: 'failed', message: 'The saved partial file differs from the source.' });
-          setTimeout(() => this.teardown(), 150);
-          return;
-        }
-        this.sent = this.acknowledged = offset;
-      }
-      if (this.finished) return;
+      if (!await this.continueAfter(message) || this.finished) return;
       this.started = performance.now();
-      this.update({ phase: 'running', bytes: offset });
+      this.update({ phase: 'running', bytes: this.acknowledged });
       await this.pump();
       return;
     }
@@ -741,8 +830,11 @@ export class TransferSession {
     if (message.type === 'VERIFIED' && message.id === id && this.pendingDigest && this.acknowledged === this.entry?.size && message.digest === this.pendingDigest) {
       this.advance(this.pendingDigest);
       this.pendingDigest = undefined;
-      if (this.entry) await this.pump();
-      else {
+      if (this.entry) {
+        if (!await this.continueAfter(message) || this.finished) return;
+        if (this.acknowledged) this.skip(this.acknowledged);
+        await this.pump();
+      } else {
         this.sendControl('TRANSFER_END');
         this.complete();
       }
@@ -753,6 +845,15 @@ export class TransferSession {
 
   private async receiverControl(message: Control) {
     if (message.type === 'CHECKPOINT_MISMATCH') throw new Error('The saved partial file differs from the source. Choose the correct file or a new destination.');
+    if (message.type === 'RESTART' && this.writer?.restartable && message.id === this.entry?.id && !this.batchLength) {
+      // Another file already had this name and size. Leave it alone and save the original beside it.
+      await this.integrity().process('digest');
+      this.skip(-this.acknowledged);
+      this.acknowledged = 0;
+      this.writer = undefined;
+      await this.prepareReceiver(false);
+      return;
+    }
     if (message.type === 'TRANSFER_END' && !this.entry) return this.complete();
     if (message.type !== 'FILE_END' || !this.entry || !this.writer || message.id !== this.entry.id ||
         message.size !== this.entry.size || this.acknowledged !== this.entry.size ||
@@ -773,8 +874,8 @@ export class TransferSession {
     this.writer = undefined;
     const id = this.entry.id;
     this.advance(digest);
-    if (this.entry) await this.prepareReceiver();
-    if (!this.finished) this.sendControl('VERIFIED', { id, digest });
+    const next = this.entry ? await this.prepareReceiver() : undefined;
+    if (!this.finished) this.sendControl('VERIFIED', { id, digest, ...next });
   }
 
   private advance(digest: string) {
@@ -853,7 +954,10 @@ export class TransferSession {
       this.signalSocket.send(JSON.stringify({ type: 'LEAVE', outcome: this.snapshot.phase, cause: this.failure }));
     }
     this.signalSocket?.close();
-    this.writer?.abort().catch(() => {});
+    const writer = this.writer;
+    // Keep received bytes for a later attempt, unless they are the ones that failed verification.
+    const settled = writer?.keep && this.failure !== 'integrity' ? writer.keep() : writer?.abort();
+    settled?.catch(() => {});
     this.writer = undefined;
     this.files = [];
     this.batch = undefined;
