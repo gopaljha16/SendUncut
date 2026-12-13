@@ -627,13 +627,14 @@ export class TransferSession {
     const file = this.files[this.fileIndex];
     const entry = this.entry;
     if (this.finished || this.snapshot.paused || !file || !entry) return;
-    if (this.acknowledged === file.size && !this.pendingDigest) {
-      this.pendingDigest = await this.finishDigest();
-      if (!this.finished) this.sendControl('FILE_END', { id: entry.id, size: file.size, digest: this.pendingDigest });
-      return;
-    }
     while (!this.finished && !this.snapshot.paused && this.sent < file.size && this.sent - this.acknowledged < this.sendCredit) {
       await this.sendBatch();
+    }
+    // The channel is ordered, so the digest can follow the last byte without waiting for its acknowledgement.
+    // That saves a round trip per file, which adds up for folders of small files.
+    if (!this.finished && !this.snapshot.paused && this.sent === file.size && !this.pendingDigest) {
+      this.pendingDigest = await this.finishDigest();
+      if (!this.finished) this.sendControl('FILE_END', { id: entry.id, size: file.size, digest: this.pendingDigest });
     }
   }
 
@@ -737,7 +738,7 @@ export class TransferSession {
       await this.pump();
       return;
     }
-    if (message.type === 'VERIFIED' && message.id === id && this.pendingDigest && message.digest === this.pendingDigest) {
+    if (message.type === 'VERIFIED' && message.id === id && this.pendingDigest && this.acknowledged === this.entry?.size && message.digest === this.pendingDigest) {
       this.advance(this.pendingDigest);
       this.pendingDigest = undefined;
       if (this.entry) await this.pump();

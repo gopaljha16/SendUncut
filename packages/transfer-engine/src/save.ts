@@ -28,8 +28,8 @@ export async function chooseResumableDestination(entry: Entry): Promise<OpenDest
         async write(bytes) {
           await writer.write(bytes);
           position += bytes.length;
-          // Grow the checkpoint interval to bound repeated copies of existing bytes.
-          if (position < entry.size && position - checkpoint >= Math.max(8 * BATCH_BYTES, checkpoint / 4)) {
+          // Each checkpoint can make the browser copy the whole file again, so space them out as it grows.
+          if (position < entry.size && position - checkpoint >= Math.max(8 * BATCH_BYTES, checkpoint / 2)) {
             await writer.close();
             writer = await handle.createWritable(settings);
             if ((await handle.getFile()).size !== position) throw new Error('The destination changed between checkpoints.');
