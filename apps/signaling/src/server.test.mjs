@@ -145,7 +145,7 @@ test('signaling checks origins, one-time roles, approval and negotiation order',
   send(sender, { type: 'LEAVE', outcome: 'failed', cause: 'space' });
   await closed;
   await app.close();
-  assert.deepEqual(reports, [{ created: 1, approved: 1, complete: 0, failed: 1, canceled: 0, deniedJoins: 3, causes: { space: 1 } }]);
+  assert.deepEqual(reports, [{ created: 1, approved: 1, complete: 0, failed: 1, canceled: 0, deniedJoins: 3, relayed: 0, relayDenied: 0, causes: { space: 1 } }]);
 });
 
 test('signaling limits concurrent WebSocket connections per IP', { timeout: 15_000 }, async (t) => {

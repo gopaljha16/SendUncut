@@ -142,6 +142,7 @@ export const topics = {
         points: [
           'Each browser asks a STUN server how it appears on the internet, then the signaling service passes those details to the other browser.',
           'The browsers connect to each other and encrypt everything with DTLS. File bytes never pass through the signaling service.',
+          'If no direct route exists and the sender agrees, the same encrypted connection can run through a relay where one is available.',
         ],
       },
       {
@@ -185,6 +186,7 @@ export const topics = {
     details: [
       'If the invitation expires, ask the sender to create a fresh one. Once used, the invitation cannot be redeemed by another browser.',
       'Use desktop Chrome or Edge for files that need to be saved directly to disk. Other browsers receive the files first and then offer them as downloads, up to the limit shown before you join.',
+      'If a direct connection is blocked, the sender may see Use encrypted relay. It suits smaller transfers, because the relay has a size limit and a monthly limit.',
       'If verification fails, create a new transfer and keep the original file available throughout.',
       'If the connection drops, keep both tabs open. The transfer continues by itself when the connection returns within 10 minutes.',
       'For a single large file, choose Save with checkpoints to keep partial progress on disk. If the transfer stops, open a new invitation and choose Continue a partial file. Do not select the partial file in a normal save window, because the browser empties it.',
@@ -197,11 +199,12 @@ export const topics = {
     intro: 'File bytes move over the connection between the sending and receiving browsers.',
     details: [
       'The service processes IP addresses and temporary session information to connect peers and limit abuse. A direct connection can expose network addresses to the other peer.',
+      'If a direct connection is blocked, the sender may be offered a relay. It is used only after the sender agrees, and both people see an Encrypted relay label. The relay provider can see both IP addresses, the timing and the amount of data. It cannot read the files, because they stay encrypted between the two browsers.',
       'File names and integrity digests travel over the established connection. Invitation material in the URL fragment is processed by the browser.',
       'The receiving browser writes the files to the location selected by the recipient. Closing the session clears the current transfer from the page.',
       'Browsers that cannot save straight to disk keep a temporary copy of large files in their private storage. It is deleted the next time you open the transfer page after closing the tab, or when you clear site data.',
       'If you save a local summary, this browser retains the date, file count and byte count until you clear the history.',
-      'The signaling service logs aggregate counts of invitations, approvals, denied joins and reported outcomes. These counts contain no addresses, file details or invitation identifiers.',
+      'The signaling service logs aggregate counts of invitations, approvals, denied joins, relay use and reported outcomes. These counts contain no addresses, file details or invitation identifiers.',
     ],
   },
   terms: {
@@ -219,7 +222,7 @@ export const topics = {
       'Desktop Chrome and Edge support direct streaming to a chosen file or folder, single-file checkpoints, and large transfers bounded by disk space.',
       'Other browsers, including phones, receive into private browser storage and then offer each file as a download. The limit is the storage the browser allows, shown before you join, and the device needs room for both copies. Without that storage the limit is 128 MB.',
       'We have checked transfers up to 1 GB byte for byte in Chromium. We have not yet measured 10 GB and 50 GB transfers between separate networks.',
-      'Connections currently require a direct WebRTC path; networks behind strict symmetric NATs or firewalls may need a mobile hotspot.',
+      'Some company, school and mobile networks block direct connections. The sender is then offered an encrypted relay if one is available and the transfer fits its limits. Otherwise, try a mobile hotspot.',
     ],
   },
 } satisfies Record<string, Topic>;

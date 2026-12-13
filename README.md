@@ -61,9 +61,25 @@ Run the signaling service as a single instance, because invitations live in memo
 
 `infra/Dockerfile` builds both parts into one image.
 
+### Optional relay
+
+Some networks block direct connections. A TURN relay can carry those transfers, but its traffic costs money, so it is off until you configure it. The sender is asked before it is used.
+
+| Variable | Meaning |
+|---|---|
+| `RELAY_MONTHLY_GB` | Required. New relay transfers are refused once this much is used or reserved in a calendar month (UTC) |
+| `RELAY_USAGE_FILE` | Required. A file that records this month's use. Keep it on storage that survives restarts and deployments |
+| `RELAY_MAX_TRANSFER_GB` | Largest transfer the relay accepts, 5 by default |
+| `TURN_KEY_ID`, `TURN_KEY_API_TOKEN` | Cloudflare Realtime TURN key |
+| `TURN_URLS`, `TURN_SECRET` | Or your own TURN server that uses coturn's `use-auth-secret` |
+
+Keep the token and secret on the signaling service only. Never put them in a `NEXT_PUBLIC_` variable.
+
+How the limit works: the whole transfer, plus 15% for overhead, is reserved before access is granted, and the unused part is returned when the transfer ends. The final amount is reported by the browsers. Someone who modifies the page could under-report it or misuse access until it expires, so this limit is not a guaranteed spending cap. Check your provider's usage figures, and set a billing alert there. With your own TURN server, also set its bandwidth limits.
+
 ## Known limits
 
 - Both people must keep the page open. There is no offline delivery.
-- There is no relay, so some restrictive networks cannot connect.
+- Without the optional relay, some restrictive networks cannot connect. A connection that started directly cannot switch to the relay later.
 - Saving straight to disk needs desktop Chrome or Edge. Other browsers receive the files first and then offer downloads.
 - Transfers up to 1 GB have been checked byte for byte. 10 GB and 50 GB transfers between separate networks have not been measured yet.

@@ -7,13 +7,14 @@ const hash = (secret) => createHash('sha256').update(secret).digest();
 const matches = (secret, expected) => typeof secret === 'string' && tokenPattern.test(secret) &&
   Boolean(expected) && timingSafeEqual(hash(secret), expected);
 
-export function roomStore({ maxRooms = 500, idleMs = 30 * 60_000, maxAgeMs = 24 * 60 * 60_000, now = Date.now } = {}) {
+export function roomStore({ maxRooms = 500, idleMs = 30 * 60_000, maxAgeMs = 24 * 60 * 60_000, now = Date.now, onRemove } = {}) {
   const rooms = new Map();
   const expires = (room) => Math.min(
     room.touched + idleMs, room.created + maxAgeMs, room.receiver.join ? room.receiver.inviteExpires : Infinity,
   );
   const remove = (room) => {
-    rooms.delete(room.id);
+    if (!rooms.delete(room.id)) return;
+    onRemove?.(room);
     for (const role of ['sender', 'receiver']) room[role].socket?.close(1000, 'Room closed');
   };
   const get = (id) => {

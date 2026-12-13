@@ -30,6 +30,7 @@ jobs:
       - run: pnpm test:experience
       - run: pnpm test:resume
       - run: pnpm test:scale
+      - run: pnpm test:relay
       - run: pnpm test:transfer
         env:
           TRANSFER_TEST_TLS: "1"

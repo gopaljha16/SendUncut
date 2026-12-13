@@ -21,6 +21,8 @@ WORKDIR /app
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=8787 STATIC_DIR=/app/web
 COPY --from=build --chown=node:node /runtime/ ./signal/
 COPY --from=build --chown=node:node /src/apps/web/out/ ./web/
+# Mount a volume here and point RELAY_USAGE_FILE into it when the optional relay is enabled.
+RUN mkdir /data && chown node:node /data
 USER node
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \

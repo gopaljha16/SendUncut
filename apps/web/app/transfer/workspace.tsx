@@ -45,6 +45,7 @@ const subscribeHash = (notify: () => void) => {
 
 const initialPhase = {
   connecting: 'Connecting',
+  relay: 'Direct connection blocked',
   waiting: 'Waiting for the other person',
   approval: 'A recipient is waiting',
   compare: 'Verify the connection',
@@ -64,7 +65,7 @@ const phaseSteps = [
 
 function currentStepIndex(phase?: Snapshot['phase']) {
   if (!phase || phase === 'connecting' || phase === 'waiting') return 0;
-  if (phase === 'approval' || phase === 'compare') return 1;
+  if (phase === 'approval' || phase === 'relay' || phase === 'compare') return 1;
   if (phase === 'select-save' || phase === 'running') return 2;
   return 3;
 }
@@ -603,6 +604,12 @@ export default function Workspace() {
                 Direct connection
               </Badge>
             )}
+            {snapshot.path === 'relay' && (
+              <Badge variant="secondary">
+                <ShieldCheck className="size-3" />
+                Encrypted relay
+              </Badge>
+            )}
           </div>
 
           {snapshot.message && (
@@ -638,6 +645,22 @@ export default function Workspace() {
               Approve recipient
             </Button>
           )}
+
+          {phase === 'relay' && (role === 'sender' ? (
+            <div className="space-y-4">
+              <p className="text-sm text-muted-foreground leading-relaxed">
+                One of these networks blocks direct connections. You can send through a relay server instead. Your files stay encrypted between the two browsers, so the relay cannot read them, and it does not store them. The relay provider can see both IP addresses and how much data passes through.
+              </p>
+              <Button size="lg" onClick={() => current.current?.allowRelay()}>
+                <ShieldCheck />
+                Use encrypted relay
+              </Button>
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground leading-relaxed">
+              One of these networks blocks direct connections. Waiting for the sender to decide whether to continue through an encrypted relay. Cancel if you do not want to use one.
+            </p>
+          ))}
 
           {phase === 'compare' && (
             <Card className="border-primary/35 bg-primary/8">

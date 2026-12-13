@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 // Notifications appear outside the page, so they never mention file names, sizes or the other person.
 const notices: Partial<Record<Phase, string>> = {
   approval: 'A recipient is waiting for your approval.',
+  relay: 'The direct connection was blocked.',
   compare: 'Compare the verification code to continue.',
   'select-save': 'Choose where to save the files.',
   complete: 'The transfer finished and every file was verified.',

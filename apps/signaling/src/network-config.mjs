@@ -1,3 +1,5 @@
+import { relaySettings } from './relay.mjs';
+
 const localOrigins = 'http://localhost:3000,http://127.0.0.1:3000';
 const split = (value) => value.split(',').map((entry) => entry.trim()).filter(Boolean);
 
@@ -21,5 +23,5 @@ export function networkConfig(env) {
   if (!Number.isSafeInteger(proxyHops) || proxyHops < 0 || proxyHops > 4) throw new Error('Invalid TRUST_PROXY_HOPS.');
   const maxRooms = Number(env.MAX_ROOMS ?? 500);
   if (!Number.isSafeInteger(maxRooms) || maxRooms < 1 || maxRooms > 50_000) throw new Error('MAX_ROOMS is outside the supported range.');
-  return { limits: { maxRooms }, origins, stunUrls, trustProxy: proxyHops || false, port, host: env.HOST ?? '127.0.0.1' };
+  return { relay: relaySettings(env), limits: { maxRooms }, origins, stunUrls, trustProxy: proxyHops || false, port, host: env.HOST ?? '127.0.0.1' };
 }

@@ -22,7 +22,7 @@ import { Separator } from '@/components/ui/separator';
 const faqs = [
   {
     question: 'Where are my files stored?',
-    answer: 'Files move directly between the sender and recipient browsers. The signaling service exchanges temporary connection information only.',
+    answer: 'Files move directly between the sender and recipient browsers. The signaling service exchanges temporary connection information only. If the networks block a direct connection, the sender may be offered an encrypted relay, which passes the data on without storing it.',
   },
   {
     question: 'Can I close my browser after sharing the link?',
@@ -38,7 +38,7 @@ const faqs = [
   },
   {
     question: 'What if the browsers cannot connect?',
-    answer: 'Some networks block direct connections. Try another network, such as a mobile hotspot, and create a new invitation.',
+    answer: 'Some networks block direct connections. If this site offers an encrypted relay, the sender can choose to use it. Otherwise, try another network, such as a mobile hotspot, and create a new invitation.',
   },
 ];
 
@@ -118,7 +118,7 @@ export default function Home() {
                 </Badge>
                 <span className="font-mono text-xs text-muted-foreground">RTCDataChannel · Ordered</span>
               </div>
-              <CardTitle className="pt-2 text-base">Zero-relay byte stream</CardTitle>
+              <CardTitle className="pt-2 text-base">Browser-to-browser byte stream</CardTitle>
               <CardDescription>Files flow directly from sender disk to recipient disk.</CardDescription>
             </CardHeader>
             <CardContent className="relative space-y-5">

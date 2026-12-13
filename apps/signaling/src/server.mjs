@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { idPattern, roomStore } from './rooms.mjs';
 import { mountStatic } from './static.mjs';
 import { networkConfig } from './network-config.mjs';
+import { createRelay } from './relay.mjs';
 
 const MAX_MESSAGE = 48 * 1024;
 const OPEN = WebSocket.OPEN;
@@ -37,19 +38,20 @@ const upgradeIp = (request, trustProxy) => {
   return hops[Math.max(0, hops.length - Number(trustProxy))] ?? remote;
 };
 
-export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir, https, reportCounts, warn } = {}) {
+export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir, https, reportCounts, warn, relay } = {}) {
   if (!origins?.length) throw new Error('Configure at least one allowed browser origin.');
   if (stunUrls.some((url) => !/^stuns?:[^/\s]+$/.test(url))) throw new Error('Expected direct-only STUN URLs.');
   const allowed = new Set(origins.map((origin) => new URL(origin).origin));
   const app = Fastify({ logger: false, bodyLimit: 1024, trustProxy, ...(https && { https }) });
-  const rooms = roomStore(limits);
+  const rooms = roomStore({ ...limits, onRemove: (room) => { if (room.relay) relay.settle(room.relay, room.relayedBytes); } });
   // Two people per room, plus headroom for reconnects that briefly overlap.
   const maxSockets = Math.ceil((limits?.maxRooms ?? 500) * 2.4);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE, perMessageDeflate: false });
   const creationLimits = new Map();
   const upgradeLimits = new Map();
+  const relayLimits = new Map();
   const activePerIp = new Map();
-  const counts = { created: 0, approved: 0, complete: 0, failed: 0, canceled: 0, deniedJoins: 0 };
+  const counts = { created: 0, approved: 0, complete: 0, failed: 0, canceled: 0, deniedJoins: 0, relayed: 0, relayDenied: 0 };
   const causes = {};
   const report = () => {
     if (!reportCounts || !Object.values(counts).some(Boolean)) return;
@@ -61,7 +63,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
     report();
     rooms.sweep();
     const now = Date.now();
-    for (const map of [creationLimits, upgradeLimits]) {
+    for (const map of [creationLimits, upgradeLimits, relayLimits]) {
       for (const [ip, entry] of map) if (entry.until <= now) map.delete(ip);
     }
     for (const socket of sockets.clients) {
@@ -97,7 +99,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
   app.get('/readyz', async () => ({ ready: true }));
   app.post('/v1/ice', async (request, reply) => {
     if (request.body != null) return reply.code(400).send({ error: 'ICE configuration takes an empty request.' });
-    return { iceServers: stunUrls.map((urls) => ({ urls })) };
+    return { iceServers: stunUrls.map((urls) => ({ urls })), ...(relay && { relay: { maxBytes: relay.maxTransferBytes } }) };
   });
   app.post('/v1/sessions', async (request, reply) => {
     if (request.body != null) return reply.code(400).send({ error: 'Session creation takes an empty request.' });
@@ -123,6 +125,23 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
     }
     sockets.handleUpgrade(request, socket, head, (ws) => sockets.emit('connection', ws, ip));
   });
+  /** Gives both people temporary relay access after the sender asks for it, within the configured limits. */
+  async function openRelay(room, bytes, ip) {
+    if (room.relay || room.relayPending) return;
+    room.relayPending = true;
+    const grant = takeWindowSlot(relayLimits, ip, 6, Date.now()) ? await relay.grant(bytes) : { denied: 'unavailable' };
+    room.relayPending = false;
+    if (grant.denied) {
+      counts.relayDenied++;
+      return emit(room.sender.socket, { type: 'RELAY_DENIED', reason: grant.denied });
+    }
+    if (rooms.get(room.id) !== room) return relay.settle(grant, 0);
+    counts.relayed++;
+    room.relay = grant;
+    room.negotiation = 'offer';
+    // The recipient comes first, so its settings are in place before the sender's new offer arrives.
+    for (const role of ['receiver', 'sender']) emit(room[role].socket, { type: 'RELAY', iceServers: grant.iceServers });
+  }
   sockets.on('connection', (socket, ip = 'unknown') => {
     activePerIp.set(ip, (activePerIp.get(ip) ?? 0) + 1);
     socket.isAlive = true;
@@ -186,6 +205,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
       if (message.type === 'LEAVE') {
         if (['complete', 'failed', 'canceled'].includes(message.outcome)) counts[message.outcome]++;
         if (message.outcome === 'failed' && failureCauses.has(message.cause)) causes[message.cause] = (causes[message.cause] ?? 0) + 1;
+        if (message.relayed !== undefined) room.relayedBytes = message.relayed;
         return rooms.remove(room);
       }
       if (message.type === 'APPROVE' && role === 'sender' && !room.approved && peer?.readyState === OPEN) {
@@ -195,6 +215,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
         return emit(socket, { type: 'APPROVE' });
       }
       if (!room.approved || peer?.readyState !== OPEN) return reject();
+      if (message.type === 'RELAY' && role === 'sender' && relay) return void openRelay(room, message.bytes, ip);
       const expected = role === 'sender' ? 'offer' : 'answer';
       if (message.type === expected.toUpperCase() && room.negotiation === expected &&
           isObject(message.description) && message.description.type === expected &&
@@ -215,12 +236,13 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { host, port, ...options } = networkConfig(process.env);
-  const app = buildSignaling({ ...options, staticDir: process.env.STATIC_DIR,
-    warn: (message) => console.warn(JSON.stringify({ event: 'configuration_warning', message })),
+  const { host, port, relay, ...options } = networkConfig(process.env);
+  const warn = (message) => console.warn(JSON.stringify({ event: 'warning', message }));
+  const app = buildSignaling({ ...options, staticDir: process.env.STATIC_DIR, warn,
+    relay: relay && createRelay(relay, { warn }),
     reportCounts: (counts) => console.log(JSON.stringify({ event: 'transfer_counts', ...counts })),
   });
   await app.listen({ host, port });
-  console.log('SendUncut signaling listening on port ' + port);
+  console.log('SendUncut signaling listening on port ' + port + (relay ? ', relay limited to ' + relay.monthlyBytes / 1e9 + ' GB a month' : ''));
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => app.close().catch(() => { process.exitCode = 1; }));
 }

@@ -5,7 +5,7 @@ import {
 import type { Destination, OpenDestination } from './save';
 
 export type Role = 'sender' | 'receiver';
-export type Phase = 'connecting' | 'waiting' | 'approval' | 'compare' | 'select-save' | 'running' | 'complete' | 'failed' | 'canceled';
+export type Phase = 'connecting' | 'relay' | 'waiting' | 'approval' | 'compare' | 'select-save' | 'running' | 'complete' | 'failed' | 'canceled';
 export type Snapshot = {
   phase: Phase; entries: Entry[]; code?: string; approvedLocally?: boolean; invite?: string;
   expiresAt?: number; bytes: number; total: number; completed: number; path?: 'direct' | 'relay';
@@ -14,7 +14,7 @@ export type Snapshot = {
   resumable?: boolean; checking?: boolean; paused?: boolean; pausedLocally?: boolean; connection?: 'reconnecting' | 'signaling';
 };
 type Credential = { id: string; token: string; proof: string };
-type Signal = { type: string; description?: RTCSessionDescriptionInit; reconnectToken?: string };
+type Signal = { type: string; description?: RTCSessionDescriptionInit; reconnectToken?: string; iceServers?: unknown; reason?: string };
 const idPattern = /^[0-9a-f]{32}$/;
 const tokenPattern = /^[0-9a-f]{64}$/;
 const encoder = new TextEncoder();
@@ -49,6 +49,22 @@ const causeOf = (error: unknown): FailureCause => {
 class FailureError extends Error {
   readonly cause: FailureCause;
   constructor(message: string, cause: FailureCause) { super(message); this.cause = cause; }
+}
+const BLOCKED = 'These networks could not connect directly. Try a mobile hotspot and create a new invitation.';
+const relayRefusals: Record<string, string> = {
+  limit: 'The encrypted relay has reached its monthly limit. Try a mobile hotspot and create a new invitation.',
+  size: 'These files are too large for the encrypted relay. Send fewer files, or try a mobile hotspot.',
+};
+
+/** Relay access comes from the signaling service, so check its shape before handing it to the browser. */
+function readRelayServers(value: unknown): RTCIceServer[] {
+  if (!Array.isArray(value) || !value.length || value.length > 8) throw new Error('Invalid relay configuration.');
+  return value.map((server) => {
+    const urls: unknown[] = [server?.urls].flat();
+    if (!urls.length || urls.some((url) => typeof url !== 'string' || !/^(?:stun|turn)s?:[^/\s]+$/.test(url)) ||
+        typeof server.username !== 'string' || typeof server.credential !== 'string') throw new Error('Invalid relay configuration.');
+    return { urls: urls as string[], username: server.username, credential: server.credential };
+  });
 }
 const EXPIRED = 'The invitation expired or the other person went offline.';
 // How long a dropped connection may take to come back while both tabs stay open.
@@ -225,6 +241,11 @@ export class TransferSession {
   private speedSamples: { time: number; bytes: number }[] = [];
   private files: File[] = [];
   private failure?: FailureCause;
+  private relayLimit?: number;
+  private relayIssued = false;
+  private relayGranted = false;
+  private relayUsed = false;
+  private networkBytes = 0;
 
   constructor(privateRole: Role, base: string, onChange: (state: Snapshot) => void) {
     this.role = privateRole;
@@ -287,7 +308,8 @@ export class TransferSession {
       } else {
         throw new Error('Invalid transfer selection.');
       }
-      const { iceServers } = await this.request('/v1/ice');
+      const { iceServers, relay } = await this.request('/v1/ice');
+      if (Number.isSafeInteger(relay?.maxBytes) && relay.maxBytes > 0) this.relayLimit = relay.maxBytes;
       if (!Array.isArray(iceServers) || iceServers.some((server) => typeof server?.urls !== 'string' || !/^stuns?:/.test(server.urls))) {
         throw new Error('Invalid direct connection configuration.');
       }
@@ -394,16 +416,49 @@ export class TransferSession {
       this.iceRetry = undefined;
       this.iceDeadline = undefined;
       this.update({ connection: this.signalReady ? undefined : 'signaling' });
+      this.readPath().catch(() => {});
     }
     if (state !== 'failed' && state !== 'disconnected') return;
     if (!this.dataOpened) {
-      if (state === 'failed') this.fail('These networks could not connect directly. Try a mobile hotspot and create a new invitation.', 'network');
+      // With a relay, the old attempt may still report its failure after the new one has begun.
+      if (state === 'failed' && !this.relayGranted) this.directBlocked();
       return;
     }
     if (this.iceDeadline) return;
     this.update({ connection: 'reconnecting' });
     this.expectRecoveryWithin(this.signalStopped ? 45_000 : RECONNECT_MS);
     this.scheduleIceRetry(1_500);
+  }
+
+  /** No direct route exists. The sender may allow a relay if the service offers one. */
+  private directBlocked() {
+    if (this.finished || this.dataOpened || this.snapshot.phase === 'relay') return;
+    clearTimeout(this.connectionTimer);
+    if (!this.relayLimit) return this.fail(BLOCKED, 'network');
+    if (this.role === 'sender' && this.snapshot.total > this.relayLimit) return this.fail(relayRefusals.size, 'network');
+    this.connectionTimer = setTimeout(() => this.fail(BLOCKED, 'network'), 10 * 60_000);
+    this.update({ phase: 'relay' });
+  }
+
+  allowRelay() {
+    if (this.role !== 'sender' || this.snapshot.phase !== 'relay') return;
+    try {
+      this.sendSignal({ type: 'RELAY', bytes: this.snapshot.total });
+      this.update({ phase: 'connecting' });
+    } catch (error) { this.fail(reason(error)); }
+  }
+
+  /** Finds out whether bytes flow directly or through the relay. */
+  private async readPath() {
+    const stats = await this.peer!.getStats();
+    const transport = [...stats.values()].find((stat) => stat.type === 'transport' && stat.selectedCandidatePairId);
+    const pair = stats.get(transport?.selectedCandidatePairId);
+    const local = stats.get(pair?.localCandidateId)?.candidateType;
+    const remote = stats.get(pair?.remoteCandidateId)?.candidateType;
+    const path = local && remote ? (local === 'relay' || remote === 'relay' ? 'relay' : 'direct') : undefined;
+    if (path === 'relay') this.relayUsed = true;
+    if (!this.finished && path) this.update({ path });
+    return path;
   }
 
   private async sendOffer(iceRestart: boolean) {
@@ -446,10 +501,12 @@ export class TransferSession {
         }
         break;
       case 'APPROVE':
-        if (this.dataOpened) break;
+        if (this.dataOpened || this.relayGranted || this.snapshot.phase === 'relay') break;
         this.update({ phase: 'connecting' });
         clearTimeout(this.connectionTimer);
-        this.connectionTimer = setTimeout(() => this.fail('These networks could not connect directly. Try a mobile hotspot and create a new invitation.', 'network'), 45_000);
+        // Offer the relay early. The direct attempt continues meanwhile and still wins if it succeeds.
+        this.connectionTimer = setTimeout(() => this.directBlocked(),
+          this.relayLimit && (this.role === 'receiver' || this.snapshot.total <= this.relayLimit) ? 20_000 : 45_000);
         if (this.role === 'sender') await this.sendOffer(false);
         break;
       case 'OFFER':
@@ -469,6 +526,19 @@ export class TransferSession {
         }
         await peer.setRemoteDescription(message.description);
         break;
+      case 'RELAY':
+        // Remembered even if a direct connection won in the meantime, so the unused reservation is returned.
+        this.relayIssued = true;
+        if (this.dataOpened || this.relayGranted || !this.relayLimit) break;
+        peer.setConfiguration({ iceServers: readRelayServers(message.iceServers) });
+        this.relayGranted = true;
+        this.update({ phase: 'connecting' });
+        clearTimeout(this.connectionTimer);
+        this.connectionTimer = setTimeout(() => this.fail('The encrypted relay could not connect these networks. Try a mobile hotspot and create a new invitation.', 'network'), 45_000);
+        if (this.role === 'sender') await this.sendOffer(true);
+        break;
+      case 'RELAY_DENIED':
+        throw new FailureError(relayRefusals[message.reason ?? ''] ?? 'The encrypted relay is not available right now. Try a mobile hotspot and create a new invitation.', 'network');
       case 'PEER_OFFLINE':
         this.peerOnline = false;
         if (!this.dataOpened) this.update({ connection: 'signaling' });
@@ -514,14 +584,10 @@ export class TransferSession {
         if (this.finished) return;
         this.trustedRemoteFingerprint = fingerprint(this.peer.remoteDescription);
         const code = await comparisonCode(this.peer, this.role, this.credentials);
-        const stats = await this.peer.getStats();
-        const transport = [...stats.values()].find((stat) => stat.type === 'transport' && stat.selectedCandidatePairId);
-        const pair = stats.get(transport?.selectedCandidatePairId);
-        const local = stats.get(pair?.localCandidateId)?.candidateType;
-        const remote = stats.get(pair?.remoteCandidateId)?.candidateType;
-        const path = local && remote ? (local === 'relay' || remote === 'relay' ? 'relay' : 'direct') : undefined;
-        if (path === 'relay') throw new Error('The selected connection would require a relay.');
-        if (!this.finished) this.update({ phase: 'compare', code, path });
+        const path = await this.readPath();
+        // The sender must have agreed to a relay first.
+        if (path === 'relay' && !this.relayGranted) throw new Error('The selected connection would require a relay.');
+        if (!this.finished) this.update({ phase: 'compare', code });
       } catch (error) { this.fail(reason(error)); }
     };
     channel.onmessage = ({ data }) => {
@@ -730,6 +796,7 @@ export class TransferSession {
       }
       if (this.finished) return;
       data.send(frame);
+      this.networkBytes += frame.byteLength;
       this.trackBuffer(buffer.byteLength + data.bufferedAmount);
     }
     this.sent = end;
@@ -756,6 +823,7 @@ export class TransferSession {
       throw new Error('A chunk arrived before the destination was ready.');
     }
     const { id, offset, bytes } = decodeChunk(buffer);
+    this.networkBytes += buffer.byteLength;
     const capacity = Math.min(this.entry.size - this.acknowledged, BATCH_BYTES);
     if (id !== this.entry.id || offset !== this.acknowledged + this.batchLength || this.batchLength + bytes.byteLength > capacity) {
       throw new Error('Unexpected file offset or receive window.');
@@ -965,7 +1033,8 @@ export class TransferSession {
     this.data?.close();
     this.peer?.close();
     if (this.signalSocket?.readyState === WebSocket.OPEN) {
-      this.signalSocket.send(JSON.stringify({ type: 'LEAVE', outcome: this.snapshot.phase, cause: this.failure }));
+      this.signalSocket.send(JSON.stringify({ type: 'LEAVE', outcome: this.snapshot.phase, cause: this.failure,
+        ...(this.relayIssued && { relayed: this.relayUsed ? this.networkBytes : 0 }) }));
     }
     this.signalSocket?.close();
     const writer = this.writer;
