@@ -30,6 +30,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@senduncut/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@senduncut/transfer-engine':
         specifier: workspace:*
         version: link:../../packages/transfer-engine

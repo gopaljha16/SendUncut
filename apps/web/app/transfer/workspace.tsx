@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { MAX_FILES } from '@senduncut/protocol';
 import type { Snapshot, TransferSession as Session } from '@senduncut/transfer-engine';
 import {
   AlertCircle,
@@ -67,8 +68,23 @@ function currentStepIndex(phase?: Snapshot['phase']) {
   return 3;
 }
 
-const MAX_FILES = 100;
 const fileKey = (file: File) => `${file.webkitRelativePath || file.name}:${file.size}:${file.lastModified}`;
+
+// Set once an invitation has been redeemed in this tab, so a refresh can explain what happened.
+const JOINED_KEY = 'senduncut:joined';
+function joinedBefore() {
+  try {
+    return sessionStorage.getItem(JOINED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+function rememberJoined(joined: boolean) {
+  try {
+    if (joined) sessionStorage.setItem(JOINED_KEY, '1');
+    else sessionStorage.removeItem(JOINED_KEY);
+  } catch {}
+}
 
 function signalBase() {
   const configured = process.env.NEXT_PUBLIC_SIGNAL_URL;
@@ -97,10 +113,11 @@ export default function Workspace() {
   const [dragging, setDragging] = useState(false);
   const [keepAwake, setKeepAwake] = useState(false);
   const [saveCapability, setSaveCapability] = useState({ single: false, folder: false, downloadLimit: 0 });
-  const [availableStorage, setAvailableStorage] = useState<number>();
+  const usedInvitation = useSyncExternalStore(subscribeHash, joinedBefore, () => false) && !fragment && !snapshot && !role;
   const [excluded, setExcluded] = useState(() => new Set<number>());
   const active = snapshot && !['complete', 'failed', 'canceled'].includes(snapshot.phase);
   const isInvitation = fragment.startsWith('#') && fragment.length > 1;
+  const composing = !snapshot && !(isInvitation && role !== 'sender') && !usedInvitation;
 
   useEffect(() => {
     const urls = objectUrls.current;
@@ -134,6 +151,16 @@ export default function Workspace() {
     );
   }, []);
 
+  // Screen sleep is the most common way to lose a long transfer, so hold the lock unless the user opts out.
+  const running = snapshot?.phase === 'running';
+  useEffect(() => {
+    if (!running || !navigator.wakeLock) return;
+    wantAwake.current = true;
+    acquireWakeLock()
+      .then(() => setKeepAwake(Boolean(wakeLock.current)))
+      .catch(() => {});
+  }, [running, acquireWakeLock]);
+
   useEffect(() => {
     const restore = () => {
       if (document.visibilityState === 'visible' && wantAwake.current && transferIsActive.current) {
@@ -155,25 +182,56 @@ export default function Workspace() {
     return () => window.removeEventListener('beforeunload', warn);
   }, [active]);
 
+  // Links inside the site change pages without a reload, so the browser's own leave-page prompt never shows.
   useEffect(() => {
-    if (snapshot?.phase !== 'select-save' || !navigator.storage?.estimate) return;
-    let cancelled = false;
-    navigator.storage
-      .estimate()
-      .then(({ quota, usage }) => {
-        if (!cancelled && typeof quota === 'number' && typeof usage === 'number') {
-          setAvailableStorage(Math.max(0, quota - usage));
-        }
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
+    if (!active) return;
+    const guard = (event: MouseEvent) => {
+      if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const link = (event.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!link || link.hasAttribute('download') || link.origin !== location.origin) return;
+      if ((link.target && link.target !== '_self') || (link.pathname === location.pathname && link.hash)) return;
+      if (window.confirm('Leaving this page stops the transfer. Leave anyway?')) return;
+      event.preventDefault();
+      event.stopPropagation();
     };
-  }, [snapshot?.phase]);
+    document.addEventListener('click', guard, true);
+    return () => document.removeEventListener('click', guard, true);
+  }, [active]);
+
+  // Accept drops anywhere on the page. Without this, a near miss makes the browser open the file itself.
+  useEffect(() => {
+    const hasFiles = (event: DragEvent) => Boolean(event.dataTransfer?.types.includes('Files'));
+    const over = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      if (composing && !busy) setDragging(true);
+      else event.dataTransfer!.dropEffect = 'none';
+    };
+    const leave = (event: DragEvent) => {
+      if (!event.relatedTarget) setDragging(false);
+    };
+    const drop = (event: DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      setDragging(false);
+      if (!composing || busy) return;
+      filesFromDrop(event.dataTransfer!, MAX_FILES)
+        .then(addFiles)
+        .catch(() => setMessage('Some dropped items could not be read. Try the file or folder picker.'));
+    };
+    window.addEventListener('dragover', over);
+    window.addEventListener('dragleave', leave);
+    window.addEventListener('drop', drop);
+    return () => {
+      window.removeEventListener('dragover', over);
+      window.removeEventListener('dragleave', leave);
+      window.removeEventListener('drop', drop);
+    };
+  });
 
   function addFiles(selection: FileList | File[]) {
     const list = Array.from(selection);
-    if (!list.length) return;
+    if (!list.length || busy || snapshot) return;
     const seen = new Set(files.map(fileKey));
     const unique = list.filter((file) => {
       const key = fileKey(file);
@@ -183,7 +241,10 @@ export default function Workspace() {
     });
     const combined = [...files, ...unique];
     setFiles(combined.slice(0, MAX_FILES));
-    if (combined.length > MAX_FILES) setMessage(`One transfer can include up to ${MAX_FILES} files.`);
+    const leftOut = combined.length - MAX_FILES;
+    if (leftOut > 0) {
+      setMessage(`${leftOut} ${leftOut === 1 ? 'file was' : 'files were'} not added. One transfer can include up to ${MAX_FILES} files, so send the rest separately or as a ZIP.`);
+    }
     else if (unique.length < list.length) setMessage('Skipped duplicate files already in this transfer.');
     else setMessage('');
   }
@@ -203,10 +264,15 @@ export default function Workspace() {
         if (state.phase === 'select-save') {
           setSaveCapability({ single: save.canSaveToDisk(1), folder: save.canSaveToDisk(2), downloadLimit: save.FALLBACK_BYTES });
         }
+        if (nextRole === 'receiver' && state.phase === 'waiting') {
+          // The invitation works once. Keep it in the address until then so a failed join can be retried.
+          history.replaceState(history.state, '', location.pathname);
+          rememberJoined(true);
+        }
+        if (state.phase === 'complete' || state.phase === 'canceled') rememberJoined(false);
         setSnapshot(state);
       });
       current.current = session;
-      if (nextRole === 'receiver') history.replaceState(history.state, '', location.pathname);
       await session.start(nextRole === 'sender' ? files : fragment);
     } catch (error) {
       setMessage(error instanceof Error ? error.message : 'The transfer could not start.');
@@ -267,6 +333,7 @@ export default function Workspace() {
     setExcluded(new Set());
     setRole(undefined);
     setMessage('');
+    rememberJoined(false);
   }
 
   const total = files.reduce((sum, file) => sum + file.size, 0);
@@ -287,12 +354,6 @@ export default function Workspace() {
     phase === 'running' && currentEntry
       ? Math.max(0, Math.min(currentEntry.size, snapshot.bytes - priorCompletedBytes))
       : 0;
-  const storageWarning =
-    phase === 'select-save' &&
-    diskSave &&
-    availableStorage !== undefined &&
-    selectedSize > 0 &&
-    availableStorage < selectedSize * (!directorySave && selected.length === 1 && snapshot?.resumable ? 2 : 1);
   const percent = snapshot?.total ? Math.min(100, Math.floor((snapshot.bytes * 100) / snapshot.total)) : 0;
   const tabStatus =
     phase === 'running'
@@ -354,7 +415,19 @@ export default function Workspace() {
         })}
       </ol>
 
-      {!snapshot && (
+      {usedInvitation && (
+        <div className="phase-panel space-y-4">
+          <div className="space-y-1.5">
+            <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">This invitation was already used</h1>
+            <p className="text-sm text-muted-foreground sm:text-base">
+              Refreshing or leaving the page ended this transfer. Ask the sender for a new invitation and open it here.
+            </p>
+          </div>
+          <Button variant="secondary" onClick={() => reset()}>Send files instead</Button>
+        </div>
+      )}
+
+      {!snapshot && !usedInvitation && (
         <div className="phase-panel space-y-5" key={isInvitation && role !== 'sender' ? 'invite' : 'compose'}>
           {isInvitation && role !== 'sender' ? (
             <div className="space-y-4">
@@ -385,21 +458,6 @@ export default function Workspace() {
                     ? 'border-primary bg-primary/10'
                     : 'border-border bg-background/50 hover:border-ring/50'
                 )}
-                onDragOver={(event) => {
-                  event.preventDefault();
-                  setDragging(true);
-                }}
-                onDragLeave={(event) => {
-                  if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false);
-                }}
-                onDrop={(event) => {
-                  event.preventDefault();
-                  setDragging(false);
-                  if (busy) return;
-                  filesFromDrop(event.dataTransfer, MAX_FILES)
-                    .then(addFiles)
-                    .catch(() => setMessage('Some dropped items could not be read. Try the file or folder picker.'));
-                }}
               >
                 <div className="mx-auto mb-3 flex size-10 items-center justify-center rounded-full border border-border bg-secondary text-accent-foreground">
                   <UploadCloud className="size-5" />
@@ -441,7 +499,7 @@ export default function Workspace() {
                     />
                   </div>
                 </div>
-                <p className="mt-3 text-xs text-muted-foreground">Or drag files or a whole folder into this box.</p>
+                <p className="mt-3 text-xs text-muted-foreground">Or drop files or a whole folder anywhere on this page.</p>
               </div>
 
               {files.length > 0 && (
@@ -650,13 +708,10 @@ export default function Workspace() {
                   Choose an empty file or your previous partial download. If either tab closes, use a fresh invitation and select the same file here. Keep it until both people see Transfer verified. Checking a large file can take time.
                 </p>
               )}
-              {storageWarning && availableStorage !== undefined && (
-                <Alert variant="warning" role="status">
-                  <AlertTriangle />
-                  <span>
-                    Your browser reports about {formatBytes(availableStorage)} of available storage. Saving this transfer—especially with checkpoints—can temporarily need extra free space on the destination drive.
-                  </span>
-                </Alert>
+              {diskSave && selectedSize >= 1_000_000_000 && (
+                <p className="text-xs text-muted-foreground leading-relaxed">
+                  Browsers cannot see how much space a drive has left. Check that the destination has more than {formatBytes(selectedSize)} free, or about twice that when saving with checkpoints.
+                </p>
               )}
             </div>
           )}
@@ -730,7 +785,14 @@ export default function Workspace() {
                   ))}
                 </dl>
               </details>
-              {downloads.length > 0 && (
+            </div>
+          )}
+
+          {!active && downloads.length > 0 && (
+            <div className="space-y-2">
+              {phase !== 'complete' && (
+                <p className="text-sm text-muted-foreground">These files arrived and were verified before the transfer stopped.</p>
+              )}
                 <ul className="divide-y divide-border/70 rounded-lg border border-border bg-background/50" aria-label="Verified downloads">
                   {downloads.map((file) => (
                     <li key={file.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
@@ -746,7 +808,6 @@ export default function Workspace() {
                     </li>
                   ))}
                 </ul>
-              )}
             </div>
           )}
 
@@ -781,10 +842,17 @@ export default function Workspace() {
           )}
 
           {!active && (
-            <Button variant="secondary" onClick={() => reset(phase === 'failed' && role === 'sender')}>
-              <RotateCcw />
-              {phase === 'failed' && role === 'sender' ? 'Retry with selected files' : 'Start over'}
-            </Button>
+            <div className="flex flex-wrap gap-3">
+              {role === 'sender' && files.length > 0 && (
+                <Button onClick={() => reset(true)}>
+                  <RotateCcw />
+                  {phase === 'complete' ? 'Send these files to someone else' : 'Retry with selected files'}
+                </Button>
+              )}
+              <Button variant="secondary" onClick={() => reset()}>
+                Start over
+              </Button>
+            </div>
           )}
         </div>
       )}

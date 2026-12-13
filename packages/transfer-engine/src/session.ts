@@ -28,6 +28,29 @@ const reason = (error: unknown) => {
   }
   return error instanceof Error ? error.message : String(error);
 };
+// Failures worth explaining to the other person. Only these fixed codes cross the connection or reach the
+// signaling counters, never the local error text.
+export const failureCodes = {
+  space: 'The other person’s device ran out of storage space.',
+  permission: 'The other person’s browser lost permission to save the files.',
+  source: 'The other person’s browser could no longer read the original file.',
+  integrity: 'A file failed its SHA-256 check on the other person’s device.',
+  other: 'The transfer stopped because of a problem on the other person’s device.',
+} as const;
+type FailureCode = keyof typeof failureCodes;
+type FailureCause = FailureCode | 'network' | 'expired' | 'peer';
+const causeOf = (error: unknown): FailureCause => {
+  if (error instanceof FailureError) return error.cause;
+  if (!(error instanceof DOMException)) return 'other';
+  if (error.name === 'QuotaExceededError') return 'space';
+  if (error.name === 'NotAllowedError') return 'permission';
+  return error.name === 'NotReadableError' ? 'source' : 'other';
+};
+class FailureError extends Error {
+  readonly cause: FailureCause;
+  constructor(message: string, cause: FailureCause) { super(message); this.cause = cause; }
+}
+const EXPIRED = 'The invitation expired or the other person went offline.';
 const terminal = (phase: Phase) => ['complete', 'failed', 'canceled'].includes(phase);
 
 class HashWorker {
@@ -187,6 +210,7 @@ export class TransferSession {
   private lastUpdate = 0;
   private speedSamples: { time: number; bytes: number }[] = [];
   private files: File[] = [];
+  private failure?: FailureCause;
 
   constructor(privateRole: Role, base: string, onChange: (state: Snapshot) => void) {
     this.role = privateRole;
@@ -273,13 +297,15 @@ export class TransferSession {
       type: reconnect ? 'RECONNECT' : 'JOIN', id: this.credentials?.id,
       token: reconnect ? this.reconnectToken : this.credentials?.token, role: this.role,
     });
-    socket.onclose = () => {
+    socket.onclose = ({ code, reason: closeReason }) => {
       if (this.finished || socket !== this.signalSocket) return;
       clearInterval(this.signalHeartbeat);
       this.signalReady = false;
-      if (this.signalFailures >= 8 && this.data?.readyState === 'open') return;
-      if (!this.reconnectToken || this.signalFailures >= 8) {
-        this.fail('The invitation expired or the other person went offline.');
+      // The server removed the room on purpose, so there is nothing left to reconnect to.
+      const gone = code === 1000 && closeReason === 'Room closed';
+      if (gone || !this.reconnectToken || this.signalFailures >= 8) {
+        if (this.data?.readyState === 'open') this.update({ connection: this.iceDeadline ? 'reconnecting' : undefined });
+        else this.fail(EXPIRED, 'expired');
         return;
       }
       this.update({ connection: this.iceDeadline ? 'reconnecting' : 'signaling' });
@@ -312,12 +338,12 @@ export class TransferSession {
     }
     if (state !== 'failed' && state !== 'disconnected') return;
     if (!this.dataOpened) {
-      if (state === 'failed') this.fail('These networks could not connect directly. Try a mobile hotspot and create a new invitation.');
+      if (state === 'failed') this.fail('These networks could not connect directly. Try a mobile hotspot and create a new invitation.', 'network');
       return;
     }
     if (this.iceDeadline) return;
     this.update({ connection: 'reconnecting' });
-    this.iceDeadline = setTimeout(() => this.fail('The direct connection could not recover. Start a new transfer.'), 45_000);
+    this.iceDeadline = setTimeout(() => this.fail('The direct connection could not recover. Start a new transfer.', 'network'), 45_000);
     this.iceRetry = setTimeout(() => {
       this.signalQueue = this.signalQueue.then(() => this.restartIce()).catch((error) => this.fail(reason(error)));
     }, 1_500);
@@ -364,7 +390,7 @@ export class TransferSession {
         if (this.dataOpened) break;
         this.update({ phase: 'connecting' });
         clearTimeout(this.connectionTimer);
-        this.connectionTimer = setTimeout(() => this.fail('These networks could not connect directly. Try a mobile hotspot and create a new invitation.'), 45_000);
+        this.connectionTimer = setTimeout(() => this.fail('These networks could not connect directly. Try a mobile hotspot and create a new invitation.', 'network'), 45_000);
         if (this.role === 'sender') await this.sendOffer(false);
         break;
       case 'OFFER':
@@ -416,8 +442,8 @@ export class TransferSession {
     this.data = channel;
     channel.binaryType = 'arraybuffer';
     channel.bufferedAmountLowThreshold = Math.min(2 * 1024 * 1024, CREDIT_BYTES / 2);
-    channel.onerror = () => this.fail('The direct transfer connection failed.');
-    channel.onclose = () => { if (!this.finished) this.fail('The other person closed the connection.'); };
+    channel.onerror = () => this.fail('The direct transfer connection failed.', 'network');
+    channel.onclose = () => { if (!this.finished) this.fail('The other person closed the connection.', 'peer'); };
     channel.onopen = async () => {
       this.dataOpened = true;
       clearTimeout(this.connectionTimer);
@@ -446,7 +472,7 @@ export class TransferSession {
         if (typeof data === 'string') await this.handleControl(readControl(data));
         else if (data instanceof ArrayBuffer) await this.receiveChunk(data);
         else throw new Error('Invalid transfer frame.');
-      }).catch((error) => this.fail(reason(error))).finally(() => { this.pendingBytes -= size; });
+      }).catch((error) => this.fail(reason(error), causeOf(error))).finally(() => { this.pendingBytes -= size; });
     };
   }
 
@@ -531,7 +557,7 @@ export class TransferSession {
       .process(buffer)
       .then(() => undefined)
       .catch((error) => {
-        this.fail(reason(error));
+        this.fail(reason(error), causeOf(error));
       });
   }
 
@@ -575,11 +601,11 @@ export class TransferSession {
     const entry = this.entry;
     const data = this.data;
     if (this.finished) return;
-    if (!file || !entry || !data) throw new Error('The source file is unavailable.');
+    if (!file || !entry || !data) throw new FailureError('The source file is unavailable.', 'source');
     const end = Math.min(file.size, this.sent + BATCH_BYTES);
     const buffer = await file.slice(this.sent, end).arrayBuffer();
     if (this.finished) return;
-    if (buffer.byteLength !== end - this.sent) throw new Error('The source file changed during transfer.');
+    if (buffer.byteLength !== end - this.sent) throw new FailureError('The source file changed during transfer.', 'source');
     const bytes = new Uint8Array(buffer);
     const negotiated = this.peer?.sctp?.maxMessageSize ?? 16 * 1024;
     const chunkLimit = Math.min(CHUNK_BYTES, (negotiated || CHUNK_BYTES + FRAME_HEADER) - FRAME_HEADER);
@@ -640,6 +666,11 @@ export class TransferSession {
     if (message.type === 'CANCEL') {
       this.update({ phase: 'canceled', message: 'The other person canceled the transfer.' });
       this.teardown();
+      return;
+    }
+    if (message.type === 'ERROR') {
+      const code = typeof message.code === 'string' && Object.hasOwn(failureCodes, message.code) ? message.code as FailureCode : 'other';
+      this.fail(failureCodes[code], 'peer');
       return;
     }
     if (message.type === 'HELLO' && !this.remoteCompared) {
@@ -728,12 +759,12 @@ export class TransferSession {
       throw new Error('The file ended before all bytes arrived.');
     }
     const digest = await this.finishDigest();
-    if (digest !== message.digest) throw new Error('The saved file failed its SHA-256 check.');
+    if (digest !== message.digest) throw new FailureError('The saved file failed its SHA-256 check.', 'integrity');
     await this.writer.close();
     if (this.writer?.savedFile) {
       const saved = await this.writer.savedFile();
       if (saved.size !== this.entry.size || await this.hashPrefix(saved, saved.size) !== digest) {
-        throw new Error('The saved file changed. Its final SHA-256 check failed.');
+        throw new FailureError('The saved file changed. Its final SHA-256 check failed.', 'integrity');
       }
       await this.integrity().process('digest');
     }
@@ -774,7 +805,7 @@ export class TransferSession {
       this.updatePause();
       this.sendControl(paused ? 'PAUSE' : 'RESUME');
       if (!this.snapshot.paused && this.role === 'sender') {
-        this.queue = this.queue.then(() => this.pump()).catch((error) => this.fail(reason(error)));
+        this.queue = this.queue.then(() => this.pump()).catch((error) => this.fail(reason(error), causeOf(error)));
       }
     } catch (error) { this.fail(reason(error)); }
   }
@@ -791,10 +822,20 @@ export class TransferSession {
     else this.teardown();
   }
 
-  private fail(message: string) {
+  private fail(message: string, cause: FailureCause = 'other') {
     if (this.finished) return;
+    this.failure = cause;
+    let notified = false;
+    if (Object.hasOwn(failureCodes, cause)) {
+      try {
+        this.sendControl('ERROR', { code: cause });
+        notified = true;
+      } catch {}
+    }
     this.update({ phase: 'failed', message });
-    this.teardown();
+    // Give the explanation a moment to leave before the connection closes.
+    if (notified) setTimeout(() => this.teardown(), 150);
+    else this.teardown();
   }
 
   private teardown() {
@@ -808,7 +849,7 @@ export class TransferSession {
     this.data?.close();
     this.peer?.close();
     if (this.signalSocket?.readyState === WebSocket.OPEN) {
-      this.signalSocket.send(JSON.stringify({ type: 'LEAVE', outcome: this.snapshot.phase }));
+      this.signalSocket.send(JSON.stringify({ type: 'LEAVE', outcome: this.snapshot.phase, cause: this.failure }));
     }
     this.signalSocket?.close();
     this.writer?.abort().catch(() => {});

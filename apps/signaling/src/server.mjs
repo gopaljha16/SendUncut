@@ -7,6 +7,7 @@ import { networkConfig } from './network-config.mjs';
 
 const MAX_MESSAGE = 48 * 1024;
 const OPEN = WebSocket.OPEN;
+const failureCauses = new Set(['network', 'expired', 'peer', 'space', 'permission', 'source', 'integrity', 'other']);
 const roles = new Set(['sender', 'receiver']);
 const opposite = (role) => role === 'sender' ? 'receiver' : 'sender';
 const isObject = (value) => value && typeof value === 'object' && !Array.isArray(value);
@@ -36,7 +37,7 @@ const upgradeIp = (request, trustProxy) => {
   return hops[Math.max(0, hops.length - Number(trustProxy))] ?? remote;
 };
 
-export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir, https, reportCounts } = {}) {
+export function buildSignaling({ origins, limits, trustProxy = false, stunUrls = [], staticDir, https, reportCounts, warn } = {}) {
   if (!origins?.length) throw new Error('Configure at least one allowed browser origin.');
   if (stunUrls.some((url) => !/^stuns?:[^/\s]+$/.test(url))) throw new Error('Expected direct-only STUN URLs.');
   const allowed = new Set(origins.map((origin) => new URL(origin).origin));
@@ -47,9 +48,11 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
   const upgradeLimits = new Map();
   const activePerIp = new Map();
   const counts = { created: 0, approved: 0, complete: 0, failed: 0, canceled: 0, deniedJoins: 0 };
+  const causes = {};
   const report = () => {
     if (!reportCounts || !Object.values(counts).some(Boolean)) return;
-    reportCounts({ ...counts });
+    reportCounts({ ...counts, ...(Object.keys(causes).length && { causes: { ...causes } }) });
+    for (const key of Object.keys(causes)) delete causes[key];
     for (const key of Object.keys(counts)) counts[key] = 0;
   };
   const clocks = setInterval(() => {
@@ -69,7 +72,13 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
   }, 30_000);
   clocks.unref();
 
+  let proxyWarned = false;
   app.addHook('onRequest', async (request, reply) => {
+    if (!trustProxy && !proxyWarned && request.headers['x-forwarded-for']) {
+      proxyWarned = true;
+      warn?.('Requests arrive through a proxy but TRUST_PROXY_HOPS is 0, so every visitor shares one rate limit. ' +
+        'Set TRUST_PROXY_HOPS to the number of proxies in front of this service.');
+    }
     reply.header('Cache-Control', 'no-store');
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Referrer-Policy', 'no-referrer');
@@ -174,6 +183,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
       if (message.type === 'HEARTBEAT') return emit(socket, { type: 'HEARTBEAT' });
       if (message.type === 'LEAVE') {
         if (['complete', 'failed', 'canceled'].includes(message.outcome)) counts[message.outcome]++;
+        if (message.outcome === 'failed' && failureCauses.has(message.cause)) causes[message.cause] = (causes[message.cause] ?? 0) + 1;
         return rooms.remove(room);
       }
       if (message.type === 'APPROVE' && role === 'sender' && !room.approved && peer?.readyState === OPEN) {
@@ -205,6 +215,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const { host, port, ...options } = networkConfig(process.env);
   const app = buildSignaling({ ...options, staticDir: process.env.STATIC_DIR,
+    warn: (message) => console.warn(JSON.stringify({ event: 'configuration_warning', message })),
     reportCounts: (counts) => console.log(JSON.stringify({ event: 'transfer_counts', ...counts })),
   });
   await app.listen({ host, port });

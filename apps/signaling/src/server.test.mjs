@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import { on, once } from 'node:events';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import { WebSocket } from 'ws';
 import { buildSignaling } from './server.mjs';
 import { roomStore } from './rooms.mjs';
@@ -135,10 +139,10 @@ test('signaling checks origins, one-time roles, approval and negotiation order',
   const stolen = await connect();
   assert.equal((await join(stolen, 'receiver', '0'.repeat(64), 'RECONNECT')).type, 'ERROR');
   const closed = once(sender, 'close');
-  send(sender, { type: 'LEAVE', outcome: 'failed' });
+  send(sender, { type: 'LEAVE', outcome: 'failed', cause: 'space' });
   await closed;
   await app.close();
-  assert.deepEqual(reports, [{ created: 1, approved: 1, complete: 0, failed: 1, canceled: 0, deniedJoins: 3 }]);
+  assert.deepEqual(reports, [{ created: 1, approved: 1, complete: 0, failed: 1, canceled: 0, deniedJoins: 3, causes: { space: 1 } }]);
 });
 
 test('signaling limits concurrent WebSocket connections per IP', { timeout: 15_000 }, async (t) => {
@@ -154,4 +158,31 @@ test('signaling limits concurrent WebSocket connections per IP', { timeout: 15_0
     opened.push(ws);
   }
   await assert.rejects(once(new WebSocket(wsUrl, { origin }), 'open'), /429/);
+});
+
+test('a proxy in front of an untrusting service is reported once', async (t) => {
+  const warnings = [];
+  const app = buildSignaling({ origins: [origin], warn: (message) => warnings.push(message) });
+  t.after(() => app.close());
+  for (let i = 0; i < 2; i++) await app.inject({ url: '/readyz', headers: { 'x-forwarded-for': '203.0.113.9' } });
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /TRUST_PROXY_HOPS/);
+});
+
+test('static pages are compressed for browsers that accept it', async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), 'senduncut-static-'));
+  const html = '<!doctype html><p>' + 'original bytes '.repeat(400);
+  await writeFile(join(folder, 'index.html'), html);
+  const app = buildSignaling({ origins: [origin], staticDir: folder });
+  t.after(async () => { await app.close(); await rm(folder, { recursive: true, force: true }); });
+  const plain = await app.inject({ url: '/' });
+  assert.equal(plain.body, html);
+  assert.equal(plain.headers['content-encoding'], undefined);
+  for (const [accept, encoding, decode] of [['gzip, br', 'br', brotliDecompressSync], ['gzip', 'gzip', gunzipSync]]) {
+    const packed = await app.inject({ url: '/', headers: { 'accept-encoding': accept } });
+    assert.equal(packed.headers['content-encoding'], encoding);
+    assert.equal(packed.headers.vary, 'Accept-Encoding');
+    assert.ok(packed.rawPayload.length < html.length / 2);
+    assert.equal(decode(packed.rawPayload).toString(), html);
+  }
 });

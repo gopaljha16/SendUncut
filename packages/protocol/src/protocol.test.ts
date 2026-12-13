@@ -24,6 +24,17 @@ test('manifest validates IDs, safe sizes and file names', () => {
   assert.throws(() => readControl('{"v":2,"type":"ACK"}'), /Unsupported/);
 });
 
+test('safe names keep extensions, dotfiles and joiners but drop disguising characters', () => {
+  const long = safeName('a'.repeat(300) + '.mov');
+  assert.equal(Array.from(long).length, 120);
+  assert.ok(long.endsWith('.mov'));
+  assert.equal(safeName('.gitignore'), '.gitignore');
+  assert.equal(safeName('क्\u200dष.mp4'), 'क्\u200dष.mp4');
+  assert.equal(safeName('👨\u200d👩.jpg'), '👨\u200d👩.jpg');
+  assert.equal(safeName('photo\u202egpj.exe'), 'photo_gpj.exe');
+  for (const name of ['.', '..', '...', ' . ']) assert.equal(safeName(name), 'received-file');
+});
+
 test('folder names are bounded and cannot escape the selected directory', () => {
   assert.deepEqual(readManifest([{ id: 0, name: 'shot.mov', size: 3, folders: ['Rushes', '../outside'] }]), [
     { id: 0, name: 'shot.mov', size: 3, folders: ['Rushes', '_outside'] },

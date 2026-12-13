@@ -7,6 +7,7 @@ export const MAX_CREDIT_BYTES = 8 * 1024 * 1024;
 export const MAX_CONTROL = 48 * 1024;
 export const MAX_FILES = 100;
 export const FALLBACK_BYTES = 128 * 1024 * 1024;
+const MAX_NAME = 120;
 export const sha256Pattern = /^[0-9a-f]{64}$/;
 
 export type Entry = { id: number; name: string; size: number; folders?: string[] };
@@ -22,9 +23,16 @@ export function readControl(text: string): Control {
 }
 
 export function safeName(name: string): string {
-  const cleaned = name.replace(/[<>:"/\\|?*\p{Cc}\p{Cf}]/gu, '_').trim().replace(/^[. ]+|[. ]+$/g, '');
+  // Zero-width joiners (U+200C/U+200D) are part of correct spelling in Indic and Persian text and in
+  // emoji. Every other invisible formatting character can disguise a name, so it is replaced.
+  const cleaned = name.replace(/[<>:"/\\|?*\p{Cc}]|(?![\u200c\u200d])\p{Cf}/gu, '_').trim()
+    .replace(/[. ]+$/, '').replace(/^\.{2,}/, '');
   if (!cleaned || /^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(cleaned)) return 'received-file';
-  return Array.from(cleaned).slice(0, 120).join('');
+  const characters = Array.from(cleaned);
+  if (characters.length <= MAX_NAME) return cleaned;
+  // Shorten the stem, never the extension: without it the saved file would not open.
+  const extension = Array.from(/\.[^. ]{1,16}$/u.exec(cleaned)?.[0] ?? '');
+  return characters.slice(0, MAX_NAME - extension.length).join('') + extension.join('');
 }
 
 export function readManifest(value: unknown): Entry[] {

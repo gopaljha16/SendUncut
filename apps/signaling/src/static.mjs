@@ -1,6 +1,8 @@
 import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { extname, resolve, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { brotliCompress, constants, gzip } from 'node:zlib';
 
 const mime = new Map([
   ['.html', 'text/html; charset=utf-8'], ['.css', 'text/css; charset=utf-8'],
@@ -10,8 +12,28 @@ const mime = new Map([
   ['.ico', 'image/x-icon'], ['.svg', 'image/svg+xml'], ['.woff2', 'font/woff2'],
 ]);
 
+const compressible = new Set(['.html', '.css', '.js', '.txt', '.json', '.xml', '.webmanifest', '.svg']);
+const encoders = {
+  br: (bytes) => promisify(brotliCompress)(bytes, { params: { [constants.BROTLI_PARAM_QUALITY]: 9 } }),
+  gzip: (bytes) => promisify(gzip)(bytes, { level: 9 }),
+};
+const preferredEncoding = (header = '') => {
+  const accepted = new Set(String(header).split(',').filter((part) => !/;\s*q=0(?:\.0*)?\s*$/.test(part))
+    .map((part) => part.split(';')[0].trim().toLowerCase()));
+  return ['br', 'gzip'].find((name) => accepted.has(name));
+};
+
 export function mountStatic(app, directory) {
   const root = resolve(directory);
+  // The export is a small fixed set of files, so each one is compressed once and kept in memory.
+  const packed = new Map();
+  const compressed = (target, info, encoding) => {
+    const key = encoding + ':' + info.mtimeMs + ':' + target;
+    if (!packed.has(key)) {
+      packed.set(key, readFile(target).then(encoders[encoding]).catch((error) => { packed.delete(key); throw error; }));
+    }
+    return packed.get(key);
+  };
   const notFound = async (reply) => {
     const page = resolve(root, '404.html');
     try {
@@ -41,6 +63,15 @@ export function mountStatic(app, directory) {
       reply.header('X-Frame-Options', 'DENY');
       reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
     }
-    return reply.header('Content-Length', info.size).type(mime.get(extname(target))).send(createReadStream(target));
+    reply.type(mime.get(extname(target)));
+    if (compressible.has(extname(target)) && info.size > 1024) {
+      reply.header('Vary', 'Accept-Encoding');
+      const encoding = preferredEncoding(request.headers['accept-encoding']);
+      if (encoding) {
+        const body = await compressed(target, info, encoding);
+        return reply.header('Content-Encoding', encoding).header('Content-Length', body.length).send(body);
+      }
+    }
+    return reply.header('Content-Length', info.size).send(createReadStream(target));
   });
 }
