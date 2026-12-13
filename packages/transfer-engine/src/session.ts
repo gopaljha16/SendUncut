@@ -509,6 +509,9 @@ export class TransferSession {
       clearTimeout(this.connectionTimer);
       try {
         if (!this.peer || !this.credentials) throw new Error('No authenticated peer is available.');
+        // The channel can open while the browser is still applying the answer, before its fingerprint is readable.
+        if (!this.peer.remoteDescription) await this.signalQueue;
+        if (this.finished) return;
         this.trustedRemoteFingerprint = fingerprint(this.peer.remoteDescription);
         const code = await comparisonCode(this.peer, this.role, this.credentials);
         const stats = await this.peer.getStats();

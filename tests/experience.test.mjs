@@ -41,6 +41,12 @@ test('files over the limit are reported, and files dropped anywhere on the page 
     for (let i = 0; i < total; i++) data.items.add(new File(['x'], 'file-' + i + '.txt', { lastModified: 1 }));
     document.querySelector('footer').dispatchEvent(new DragEvent('drop', { dataTransfer: data, bubbles: true, cancelable: true }));
   }, count);
+  // Drops are only handled once the page has started.
+  await page.waitForFunction(() => {
+    const event = new DragEvent('dragover', { dataTransfer: new DataTransfer(), cancelable: true });
+    event.dataTransfer.items.add(new File(['x'], 'probe.txt'));
+    return !window.dispatchEvent(event);
+  });
   await drop(2);
   await page.getByText('2 files ready').waitFor();
   await drop(MAX_FILES + 3);
@@ -75,4 +81,23 @@ test('the sender learns why the recipient stopped', { timeout: 120_000 }, async 
   await bothSee([sender, receiver], 'Transfer interrupted');
   await receiver.getByText(/destination is out of space/).waitFor();
   await sender.getByText('The other person’s device ran out of storage space.').waitFor();
+});
+
+test('a connection that opens before the answer is fully applied still reaches verification', { timeout: 120_000 }, async (t) => {
+  const { origin, newPage } = await startSite(t);
+  const [sender, receiver] = [await newPage(() => {
+    const apply = RTCPeerConnection.prototype.setRemoteDescription;
+    const { get } = Object.getOwnPropertyDescriptor(RTCPeerConnection.prototype, 'remoteDescription');
+    const applied = new WeakSet();
+    RTCPeerConnection.prototype.setRemoteDescription = async function (description) {
+      await apply.call(this, description);
+      await new Promise((done) => setTimeout(done, 800));
+      applied.add(this);
+    };
+    Object.defineProperty(RTCPeerConnection.prototype, 'remoteDescription', {
+      get() { return applied.has(this) ? get.call(this) : null; },
+    });
+  }), await newPage()];
+  await pair(sender, receiver, await invite(origin, sender, textFile('note.txt')));
+  await receiver.getByRole('heading', { name: 'Choose where to save' }).waitFor();
 });
