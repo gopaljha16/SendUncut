@@ -4,7 +4,7 @@ import { ArrowRight } from 'lucide-react';
 import { PageShell } from '@/components/page-shell';
 import { buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardHeader } from '@/components/ui/card';
-import { siteOrigin } from '../../public-topics';
+import { shareImages, siteOrigin } from '../../public-topics';
 import Calculator from './calculator';
 
 const tools = {
@@ -34,7 +34,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     title,
     description,
     alternates: url && { canonical: url },
-    openGraph: { title, description, url },
+    openGraph: { title, description, url, images: shareImages() },
   };
 }
 

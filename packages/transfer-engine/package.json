@@ -7,7 +7,7 @@
     "./save": "./src/save.ts"
   },
   "dependencies": {
-    "@noble/hashes": "2.4.0",
+    "@noble/hashes": "2.5.0",
     "@senduncut/protocol": "workspace:*",
     "hash-wasm": "4.13.0"
   }

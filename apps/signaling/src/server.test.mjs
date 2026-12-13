@@ -22,6 +22,9 @@ test('production signaling requires explicit HTTPS origins and STUN', () => {
   });
   assert.deepEqual(configured.origins, ['https://site.example']);
   assert.equal(configured.trustProxy, 1);
+  assert.deepEqual(configured.limits, { maxRooms: 500 });
+  assert.equal(networkConfig({ MAX_ROOMS: '2000' }).limits.maxRooms, 2000);
+  assert.throws(() => networkConfig({ MAX_ROOMS: 'many' }), /MAX_ROOMS/);
   assert.throws(() => buildSignaling({ ...configured, stunUrls: ['turn:turn.example:3478'] }), /direct-only/);
 });
 

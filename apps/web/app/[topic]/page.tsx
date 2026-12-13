@@ -5,11 +5,11 @@ import { ArrowRight, Calculator } from 'lucide-react';
 import { PageShell } from '@/components/page-shell';
 import { buttonVariants } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
-import { siteOrigin, topics } from '../public-topics';
+import { shareImages, siteOrigin, topics, type Topic } from '../public-topics';
 
 type Props = { params: Promise<{ topic: string }> };
 
-function contentFor(key: string) {
+function contentFor(key: string): Topic | undefined {
   return Object.hasOwn(topics, key) ? topics[key as keyof typeof topics] : undefined;
 }
 
@@ -27,7 +27,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
     title: content.title,
     description: content.intro,
     alternates: url && { canonical: url },
-    openGraph: { title: content.title, description: content.intro, url },
+    openGraph: { title: content.title, description: content.intro, url, images: shareImages() },
   };
 }
 
@@ -48,6 +48,14 @@ export default async function TopicPage({ params }: Props) {
                 </p>
               ))}
             </div>
+            {content.sections?.map((section) => (
+              <section key={section.heading} className="space-y-2 pt-3">
+                <h2 className="text-lg font-semibold tracking-tight">{section.heading}</h2>
+                <ul className="list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-foreground/90">
+                  {section.points.map((point) => <li key={point}>{point}</li>)}
+                </ul>
+              </section>
+            ))}
             <div className="flex flex-wrap gap-3 pt-4">
               <Link href="/transfer/" className={buttonVariants()}>
                 Start a transfer

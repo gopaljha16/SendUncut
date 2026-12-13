@@ -1,7 +1,7 @@
 import type { Metadata, Viewport } from 'next';
 import { Geist, Geist_Mono } from 'next/font/google';
 import './styles.css';
-import { siteOrigin } from './public-topics';
+import { shareImages, siteOrigin } from './public-topics';
 import Installable from './installable';
 import { themeInitScript } from './theme';
 
@@ -34,9 +34,11 @@ export const metadata: Metadata = {
     siteName: 'SendUncut',
     title: 'Send Large Videos Without Compression | SendUncut',
     description,
+    images: shareImages(),
   },
   twitter: {
-    card: 'summary',
+    card: 'summary_large_image',
+    images: shareImages(),
     title: 'Send Large Videos Without Compression | SendUncut',
     description,
   },

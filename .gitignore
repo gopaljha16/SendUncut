@@ -12,6 +12,7 @@ playwright-report/
 *.key
 docs/
 *.md
+!/README.md
 *.tsbuildinfo
 next-env.d.ts
 .vercel/

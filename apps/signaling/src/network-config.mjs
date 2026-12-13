@@ -19,5 +19,7 @@ export function networkConfig(env) {
   const proxyHops = Number(env.TRUST_PROXY_HOPS ?? 0);
   if (!Number.isSafeInteger(port) || port < 1 || port > 65_535) throw new Error('PORT is outside the supported range.');
   if (!Number.isSafeInteger(proxyHops) || proxyHops < 0 || proxyHops > 4) throw new Error('Invalid TRUST_PROXY_HOPS.');
-  return { origins, stunUrls, trustProxy: proxyHops || false, port, host: env.HOST ?? '127.0.0.1' };
+  const maxRooms = Number(env.MAX_ROOMS ?? 500);
+  if (!Number.isSafeInteger(maxRooms) || maxRooms < 1 || maxRooms > 50_000) throw new Error('MAX_ROOMS is outside the supported range.');
+  return { limits: { maxRooms }, origins, stunUrls, trustProxy: proxyHops || false, port, host: env.HOST ?? '127.0.0.1' };
 }

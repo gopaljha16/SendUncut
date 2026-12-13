@@ -43,6 +43,8 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
   const allowed = new Set(origins.map((origin) => new URL(origin).origin));
   const app = Fastify({ logger: false, bodyLimit: 1024, trustProxy, ...(https && { https }) });
   const rooms = roomStore(limits);
+  // Two people per room, plus headroom for reconnects that briefly overlap.
+  const maxSockets = Math.ceil((limits?.maxRooms ?? 500) * 2.4);
   const sockets = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE, perMessageDeflate: false });
   const creationLimits = new Map();
   const upgradeLimits = new Map();
@@ -115,7 +117,7 @@ export function buildSignaling({ origins, limits, trustProxy = false, stunUrls =
     }
     const ip = upgradeIp(request, trustProxy);
     const active = activePerIp.get(ip) ?? 0;
-    if (sockets.clients.size >= 1_200 || active >= 16 || !takeWindowSlot(upgradeLimits, ip, 40, Date.now())) {
+    if (sockets.clients.size >= maxSockets || active >= 16 || !takeWindowSlot(upgradeLimits, ip, 40, Date.now())) {
       socket.end('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
       return;
     }
