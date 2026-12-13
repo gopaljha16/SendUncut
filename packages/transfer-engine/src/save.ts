@@ -107,6 +107,63 @@ async function openFolder(parent: FileSystemDirectoryHandle, name: string) {
   }
 }
 
+const STAGE_PREFIX = 'senduncut-';
+
+/** How much this browser can receive without writing straight to a chosen file: more than memory allows if it has private disk storage. */
+export async function downloadLimit() {
+  try {
+    if (!('createWritable' in FileSystemFileHandle.prototype) || !navigator.locks) return FALLBACK_BYTES;
+    await navigator.storage.getDirectory();
+    const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+    return Math.max(FALLBACK_BYTES, Math.floor((quota - usage) * 0.9));
+  } catch {
+    return FALLBACK_BYTES;
+  }
+}
+
+/** Receives into the browser's private storage, then offers each file as a download backed by disk instead of memory. */
+async function stageDownloads(onDownload: (entry: Entry, blob: Blob) => void): Promise<OpenDestination> {
+  const name = STAGE_PREFIX + crypto.randomUUID();
+  // The lock lasts as long as this tab, which marks the folder as in use for clearStagedDownloads().
+  await new Promise<void>((resolve) => {
+    navigator.locks.request(name, () => { resolve(); return new Promise(() => {}); }).catch(() => {});
+  });
+  const folder = await (await navigator.storage.getDirectory()).getDirectoryHandle(name, { create: true });
+  return async (entry) => {
+    const handle = await folder.getFileHandle(String(entry.id), { create: true });
+    const writer = await handle.createWritable();
+    return {
+      write: (bytes) => writer.write(bytes),
+      async close() {
+        await writer.close();
+        const file = await handle.getFile();
+        if (file.size !== entry.size) throw new Error('The prepared download is incomplete. Start a new transfer.');
+        // A generic type keeps the browser from opening received pages or scripts on this site.
+        onDownload(entry, file.slice(0, file.size, 'application/octet-stream'));
+      },
+      async abort() {
+        await writer.abort();
+        await folder.removeEntry(String(entry.id)).catch(() => {});
+      },
+    };
+  };
+}
+
+/** Deletes temporary copies left by tabs that have since closed. */
+export async function clearStagedDownloads() {
+  if (!navigator.locks || !navigator.storage?.getDirectory) return;
+  const root = await navigator.storage.getDirectory();
+  const names: string[] = [];
+  for await (const name of (root as FileSystemDirectoryHandle & { keys(): AsyncIterable<string> }).keys()) {
+    if (name.startsWith(STAGE_PREFIX)) names.push(name);
+  }
+  for (const name of names) {
+    await navigator.locks.request(name, { ifAvailable: true }, async (lock) => {
+      if (lock) await root.removeEntry(name, { recursive: true });
+    });
+  }
+}
+
 export function canSaveToDisk(count: number) {
   const picker = window as PickerWindow;
   return count === 1 ? Boolean(picker.showSaveFilePicker) : Boolean(picker.showDirectoryPicker);
@@ -116,7 +173,8 @@ export async function chooseDestination(entries: Entry[], useDownload: boolean, 
   const picker = window as PickerWindow;
   if (useDownload) {
     const total = entries.reduce((sum, entry) => sum + entry.size, 0);
-    if (total > FALLBACK_BYTES) throw new Error('Use a desktop browser with direct disk saving for this transfer.');
+    if (total > await downloadLimit()) throw new Error('Use a desktop browser with direct disk saving for this transfer.');
+    if (total > FALLBACK_BYTES) return stageDownloads(onDownload);
     return async (entry) => {
       // The session transfers each written buffer to the hash worker right after write()
       // resolves, which detaches it. Copy into a Blob now so the download keeps the bytes.

@@ -30,11 +30,11 @@ const faqs = [
   },
   {
     question: 'Which browser should I use?',
-    answer: 'Desktop Chrome and Edge support saving directly to disk. Other browsers fall back to smaller in-memory downloads.',
+    answer: 'Desktop Chrome and Edge save directly to disk and suit the largest files. Other browsers receive the files first and then offer them as downloads.',
   },
   {
     question: 'Is there a file size limit?',
-    answer: 'With direct disk saving in desktop Chrome or Edge, the limit is the free space on the recipient’s drive. Browsers without it can download up to 128 MB per transfer.',
+    answer: 'With direct disk saving in desktop Chrome or Edge, the limit is the free space on the recipient’s drive. Other browsers are limited by the storage they allow, which is shown before you join. One transfer can include up to 5,000 files.',
   },
   {
     question: 'What if the browsers cannot connect?',

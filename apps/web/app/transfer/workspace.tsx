@@ -9,7 +9,6 @@ import {
   Check,
   CheckCircle2,
   Download,
-  File as FileIcon,
   Files,
   FolderOpen,
   HardDriveDownload,
@@ -31,10 +30,12 @@ import { Progress } from '@/components/ui/progress';
 import { formatBytes, formatDuration } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import { filesFromDrop } from './dropped-files';
+import { Downloads, type DownloadItem } from './downloads';
+import { entryPath, fileKey, SelectedFiles, TransferFiles } from './file-list';
+import { NotifyToggle } from './notify-toggle';
 import ShareTools from './share-tools';
 import LocalHistory from './local-history';
 
-type DownloadItem = { id: number; name: string; url: string };
 type SaveModule = typeof import('@senduncut/transfer-engine/save');
 
 const subscribeHash = (notify: () => void) => {
@@ -68,7 +69,6 @@ function currentStepIndex(phase?: Snapshot['phase']) {
   return 3;
 }
 
-const fileKey = (file: File) => `${file.webkitRelativePath || file.name}:${file.size}:${file.lastModified}`;
 
 // Set once an invitation has been redeemed in this tab, so a refresh can explain what happened.
 const JOINED_KEY = 'senduncut:joined';
@@ -114,6 +114,8 @@ export default function Workspace() {
   const [keepAwake, setKeepAwake] = useState(false);
   const [saveCapability, setSaveCapability] = useState({ single: false, folder: false, partial: false, downloadLimit: 0 });
   const usedInvitation = useSyncExternalStore(subscribeHash, joinedBefore, () => false) && !fragment && !snapshot && !role;
+  const [receiveLimit, setReceiveLimit] = useState<number>();
+  const heading = useRef<HTMLHeadingElement>(null);
   const [excluded, setExcluded] = useState(() => new Set<number>());
   const active = snapshot && !['complete', 'failed', 'canceled'].includes(snapshot.phase);
   const isInvitation = fragment.startsWith('#') && fragment.length > 1;
@@ -150,6 +152,22 @@ export default function Workspace() {
       { once: true }
     );
   }, []);
+
+  useEffect(() => {
+    import('@senduncut/transfer-engine/save')
+      .then(async (save) => {
+        save.clearStagedDownloads().catch(() => {});
+        if (!save.canSaveToDisk(1)) setReceiveLimit(await save.downloadLimit());
+      })
+      .catch(() => {});
+  }, []);
+
+  // Every phase replaces the panel, which drops keyboard focus. Moving it to the new heading keeps the
+  // place for keyboard users and makes screen readers announce the step.
+  const currentPhase = snapshot?.phase;
+  useEffect(() => {
+    if (currentPhase) heading.current?.focus({ preventScroll: true });
+  }, [currentPhase]);
 
   // Screen sleep is the most common way to lose a long transfer, so hold the lock unless the user opts out.
   const running = snapshot?.phase === 'running';
@@ -260,9 +278,10 @@ export default function Workspace() {
         import('@senduncut/transfer-engine/save'),
       ]);
       saveModule.current = save;
+      const downloadLimit = await save.downloadLimit();
       const session = new engine.TransferSession(nextRole, signalBase(), (state) => {
         if (state.phase === 'select-save') {
-          setSaveCapability({ single: save.canSaveToDisk(1), folder: save.canSaveToDisk(2), partial: save.canContinuePartialFile(), downloadLimit: save.FALLBACK_BYTES });
+          setSaveCapability({ single: save.canSaveToDisk(1), folder: save.canSaveToDisk(2), partial: save.canContinuePartialFile(), downloadLimit });
         }
         if (nextRole === 'receiver' && state.phase === 'waiting') {
           // The invitation works once. Keep it in the address until then so a failed join can be retried.
@@ -324,6 +343,16 @@ export default function Workspace() {
       setMessage('The browser could not keep the screen awake. Keep this tab open.');
     }
   }
+
+  const removeFile = useCallback((file: File) => setFiles((previous) => previous.filter((other) => other !== file)), []);
+  const toggleEntry = useCallback((id: number, checked: boolean) => {
+    setExcluded((previous) => {
+      const next = new Set(previous);
+      if (checked) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
 
   const reset = useCallback((keepFiles = false) => {
     current.current?.dispose();
@@ -450,6 +479,14 @@ export default function Workspace() {
                   Join when the sender is online. Compare the verification code with them before accepting any files.
                 </p>
               </div>
+              {receiveLimit !== undefined && (
+                <Alert variant="warning">
+                  <AlertTriangle />
+                  <span>
+                    This browser cannot save straight to disk. It can receive up to about {formatBytes(receiveLimit)} and then offer the files as downloads. For anything larger, open this invitation in desktop Chrome or Edge before joining, because it works only once.
+                  </span>
+                </Alert>
+              )}
               <Button size="lg" disabled={busy} onClick={() => start('receiver')}>
                 {busy && <Loader2 className="animate-spin" />}
                 Join transfer
@@ -541,29 +578,7 @@ export default function Workspace() {
                       )}
                     </div>
                   </div>
-                  <ul className="max-h-60 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-background/50" aria-label="Selected files">
-                    {files.map((file, index) => (
-                      <li key={fileKey(file)} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
-                        <div className="flex min-w-0 items-center gap-2.5">
-                          <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                          <span className="truncate font-medium">{file.webkitRelativePath || file.name}</span>
-                        </div>
-                        <div className="flex shrink-0 items-center gap-2">
-                          <span className="font-mono text-xs text-muted-foreground tabular-nums">{formatBytes(file.size)}</span>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            aria-label={'Remove ' + (file.webkitRelativePath || file.name)}
-                            disabled={busy}
-                            onClick={() => setFiles((previous) => previous.filter((_, position) => position !== index))}
-                          >
-                            <X className="size-3.5" />
-                            <span className="sr-only sm:not-sr-only">Remove</span>
-                          </Button>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
+                  <SelectedFiles files={files} disabled={busy} onRemove={removeFile} />
                 </div>
               )}
 
@@ -579,7 +594,7 @@ export default function Workspace() {
       {snapshot && (
         <div className="phase-panel space-y-5" key={phase}>
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">
+            <h1 ref={heading} tabIndex={-1} className="text-2xl font-bold tracking-tight outline-none sm:text-3xl">
               {snapshot.phase === 'running' && snapshot.paused ? 'Transfer paused' : initialPhase[snapshot.phase]}
             </h1>
             {snapshot.path === 'direct' && (
@@ -656,42 +671,15 @@ export default function Workspace() {
           )}
 
           {fileTotal > 0 && ['select-save', 'running', 'complete'].includes(phase ?? '') && (
-            <ul className="max-h-64 divide-y divide-border/70 overflow-y-auto rounded-lg border border-border bg-background/50" aria-label="Transfer files">
-              {snapshot.entries.map((entry, index) => {
-                const name = [...(entry.folders ?? []), entry.name].join('/');
-                return (
-                  <li key={entry.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      {phase === 'select-save' && fileTotal > 1 && (
-                        <input
-                          type="checkbox"
-                          aria-label={'Save ' + name}
-                          checked={!excluded.has(entry.id)}
-                          className="size-4 rounded border-input accent-primary cursor-pointer"
-                          onChange={(event) => {
-                            const next = new Set(excluded);
-                            if (event.target.checked) next.delete(entry.id);
-                            else next.add(entry.id);
-                            setExcluded(next);
-                          }}
-                        />
-                      )}
-                      <FileIcon className="size-4 shrink-0 text-muted-foreground" />
-                      <span className="truncate font-medium">{name}</span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span className="font-mono text-xs text-muted-foreground tabular-nums">{formatBytes(entry.size)}</span>
-                      {index < snapshot.completed && <Badge variant="success">Verified</Badge>}
-                      {phase === 'running' && index === snapshot.completed && (
-                        <Badge className="font-mono tabular-nums">
-                          {entry.size ? Math.min(100, Math.floor((currentFileBytes * 100) / entry.size)) + '%' : 'Active'}
-                        </Badge>
-                      )}
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+            <TransferFiles
+              entries={snapshot.entries}
+              completed={snapshot.completed}
+              activeStatus={phase === 'running' && currentEntry
+                ? currentEntry.size ? Math.min(100, Math.floor((currentFileBytes * 100) / currentEntry.size)) + '%' : 'Active'
+                : undefined}
+              excluded={phase === 'select-save' && fileTotal > 1 ? excluded : undefined}
+              onToggle={toggleEntry}
+            />
           )}
 
           {phase === 'select-save' && (
@@ -813,7 +801,7 @@ export default function Workspace() {
                 <dl className="verification-hashes mt-3 space-y-2.5">
                   {snapshot.entries.map((entry, index) => (
                     <div key={entry.id} className="space-y-0.5 rounded-md border border-border/60 bg-card/60 p-2.5">
-                      <dt className="text-xs font-medium text-muted-foreground">{[...(entry.folders ?? []), entry.name].join('/')}</dt>
+                      <dt className="text-xs font-medium text-muted-foreground">{entryPath(entry)}</dt>
                       <dd className="m-0">
                         <code className="break-all font-mono text-xs text-foreground">{snapshot.hashes[index]}</code>
                       </dd>
@@ -824,28 +812,7 @@ export default function Workspace() {
             </div>
           )}
 
-          {!active && downloads.length > 0 && (
-            <div className="space-y-2">
-              {phase !== 'complete' && (
-                <p className="text-sm text-muted-foreground">These files arrived and were verified before the transfer stopped.</p>
-              )}
-                <ul className="divide-y divide-border/70 rounded-lg border border-border bg-background/50" aria-label="Verified downloads">
-                  {downloads.map((file) => (
-                    <li key={file.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-sm">
-                      <span className="truncate font-medium">{file.name}</span>
-                      <a
-                        href={file.url}
-                        download={file.name}
-                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-accent-foreground hover:underline"
-                      >
-                        <Download className="size-3.5" />
-                        Download
-                      </a>
-                    </li>
-                  ))}
-                </ul>
-            </div>
-          )}
+          {!active && downloads.length > 0 && <Downloads items={downloads} complete={phase === 'complete'} />}
 
           {phase === 'running' && (
             <div className="flex flex-wrap gap-3">
@@ -892,6 +859,8 @@ export default function Workspace() {
           )}
         </div>
       )}
+
+      <NotifyToggle phase={phase} visible={Boolean(active)} />
 
       {(!snapshot || phase === 'complete') && (
         <LocalHistory

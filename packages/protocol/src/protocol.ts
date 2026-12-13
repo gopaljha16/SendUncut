@@ -5,7 +5,9 @@ export const BATCH_BYTES = 1024 * 1024;
 export const CREDIT_BYTES = 4 * 1024 * 1024;
 export const MAX_CREDIT_BYTES = 8 * 1024 * 1024;
 export const MAX_CONTROL = 48 * 1024;
-export const MAX_FILES = 100;
+export const MAX_FILES = 5_000;
+/** Most files a version without multi-part lists accepts. */
+export const SINGLE_PART_FILES = 100;
 export const FALLBACK_BYTES = 128 * 1024 * 1024;
 const MAX_NAME = 120;
 export const sha256Pattern = /^[0-9a-f]{64}$/;
@@ -35,10 +37,12 @@ export function safeName(name: string): string {
   return characters.slice(0, MAX_NAME - extension.length).join('') + extension.join('');
 }
 
-export function readManifest(value: unknown): Entry[] {
-  if (!Array.isArray(value) || !value.length || value.length > MAX_FILES) throw new Error('Invalid file list.');
-  let total = 0;
-  return value.map((entry: unknown, id) => {
+/** Validates a file list, or the next part of one that continues after `previous`. */
+export function readManifest(value: unknown, previous: Entry[] = []): Entry[] {
+  if (!Array.isArray(value) || !value.length || previous.length + value.length > MAX_FILES) throw new Error('Invalid file list.');
+  let total = previous.reduce((sum, entry) => sum + entry.size, 0);
+  return value.map((entry: unknown, index) => {
+    const id = previous.length + index;
     if (!entry || typeof entry !== 'object' || !('id' in entry) || entry.id !== id ||
         !('name' in entry) || typeof entry.name !== 'string' || entry.name.length === 0 || entry.name.length > 512 ||
         !('size' in entry) || typeof entry.size !== 'number' || !Number.isSafeInteger(entry.size) || entry.size < 0) {
@@ -54,6 +58,22 @@ export function readManifest(value: unknown): Entry[] {
     const folders = Array.isArray(rawFolders) ? rawFolders.map(safeName) : [];
     return { id, name: safeName(entry.name), size: entry.size, ...(folders.length ? { folders } : {}) };
   });
+}
+
+/** Splits a file list into parts that each fit in one control message. */
+export function splitManifest(entries: Entry[]): Entry[][] {
+  const parts: Entry[][] = [];
+  let room = 0;
+  for (const entry of entries) {
+    const bytes = utf8.encode(JSON.stringify(entry)).byteLength + 1;
+    if (!parts.length || bytes > room) {
+      parts.push([]);
+      room = MAX_CONTROL - 1024;
+    }
+    parts[parts.length - 1].push(entry);
+    room -= bytes;
+  }
+  return parts;
 }
 
 export function encodeChunk(id: number, offset: number, bytes: Uint8Array): ArrayBuffer {

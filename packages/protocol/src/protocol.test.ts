@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { BATCH_BYTES, CREDIT_BYTES, MAX_CREDIT_BYTES, decodeChunk, encodeChunk, readControl, readManifest, safeName } from './protocol.ts';
+import { BATCH_BYTES, CREDIT_BYTES, MAX_CREDIT_BYTES, decodeChunk, encodeChunk, readControl, readManifest, safeName, splitManifest, MAX_CONTROL, MAX_FILES } from './protocol.ts';
 
 test('flow-control credit bounds stay aligned to batch size', () => {
   assert.ok(CREDIT_BYTES >= BATCH_BYTES && MAX_CREDIT_BYTES >= CREDIT_BYTES);
@@ -33,6 +33,21 @@ test('safe names keep extensions, dotfiles and joiners but drop disguising chara
   assert.equal(safeName('👨\u200d👩.jpg'), '👨\u200d👩.jpg');
   assert.equal(safeName('photo\u202egpj.exe'), 'photo_gpj.exe');
   for (const name of ['.', '..', '...', ' . ']) assert.equal(safeName(name), 'received-file');
+});
+
+test('long file lists travel in parts that fit a control message and keep their order', () => {
+  const entries = Array.from({ length: MAX_FILES }, (_, id) => ({ id, name: 'फोटो-' + id + '.cr3', size: id, folders: ['शादी', 'कैमरा'] }));
+  const parts = splitManifest(entries);
+  assert.ok(parts.length > 1);
+  const received: ReturnType<typeof readManifest> = [];
+  for (const part of parts) {
+    const message = JSON.stringify({ v: 1, type: 'MANIFEST', entries: part, more: true });
+    assert.ok(new TextEncoder().encode(message).byteLength <= MAX_CONTROL);
+    received.push(...readManifest(readControl(message).entries, received));
+  }
+  assert.deepEqual(received, entries);
+  assert.throws(() => readManifest([{ id: MAX_FILES, name: 'one-more', size: 0 }], received), /file list/);
+  assert.throws(() => readManifest([{ id: 0, name: 'repeated', size: 0 }], received.slice(0, 5)), /details/);
 });
 
 test('folder names are bounded and cannot escape the selected directory', () => {

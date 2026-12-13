@@ -1,6 +1,6 @@
 import {
-  BATCH_BYTES, CHUNK_BYTES, CREDIT_BYTES, FRAME_HEADER, MAX_CONTROL, MAX_CREDIT_BYTES, VERSION, decodeChunk, encodeChunk,
-  readControl, readManifest, sha256Pattern, type Control, type Entry,
+  BATCH_BYTES, CHUNK_BYTES, CREDIT_BYTES, FRAME_HEADER, MAX_CONTROL, MAX_CREDIT_BYTES, SINGLE_PART_FILES, VERSION, decodeChunk, encodeChunk,
+  readControl, readManifest, sha256Pattern, splitManifest, type Control, type Entry,
 } from '@senduncut/protocol';
 import type { Destination, OpenDestination } from './save';
 
@@ -196,6 +196,8 @@ export class TransferSession {
   private lastSignal = 0;
   private peerOnline = false;
   private peerResumes = false;
+  private peerReadsParts = false;
+  private manifest: Entry[] = [];
   private dataOpened = false;
   private trustedRemoteFingerprint?: string;
   private pausedLocally = false;
@@ -538,7 +540,7 @@ export class TransferSession {
     if (this.snapshot.phase !== 'compare' || !this.snapshot.code || this.snapshot.approvedLocally) return;
     try {
       this.update({ approvedLocally: true });
-      this.sendControl('HELLO', { resumable: true, resumeFiles: true, maxCredit: MAX_CREDIT_BYTES });
+      this.sendControl('HELLO', { resumable: true, resumeFiles: true, manifestParts: true, maxCredit: MAX_CREDIT_BYTES });
       this.tryPair();
     } catch (error) { this.fail(reason(error)); }
   }
@@ -546,12 +548,18 @@ export class TransferSession {
   private tryPair() {
     if (this.paired || !this.remoteCompared || !this.snapshot.approvedLocally) return;
     this.paired = true;
-    if (this.role === 'sender') this.sendControl('MANIFEST', { entries: this.snapshot.entries });
+    if (this.role !== 'sender') return;
+    const parts = splitManifest(this.snapshot.entries);
+    if (!this.peerReadsParts && (parts.length > 1 || this.snapshot.entries.length > SINGLE_PART_FILES)) {
+      throw new Error('The other person has an older version of this page open. Ask them to reload it, then create a new invitation.');
+    }
+    parts.forEach((entries, index) => this.sendControl('MANIFEST', { entries, more: index < parts.length - 1 }));
   }
 
   private selectEntries(ids: unknown, apply = true) {
     if (!Array.isArray(ids) || !ids.length || ids.some((id) => !Number.isSafeInteger(id))) throw new Error('Choose at least one file.');
-    const selected = this.snapshot.entries.filter((entry) => ids.includes(entry.id));
+    const wanted = new Set(ids);
+    const selected = this.snapshot.entries.filter((entry) => wanted.has(entry.id));
     if (selected.length !== ids.length) throw new Error('The selected files do not match the transfer.');
     if (apply) this.update({ entries: selected, total: selected.reduce((sum, entry) => sum + entry.size, 0) });
     return selected;
@@ -783,13 +791,16 @@ export class TransferSession {
         ? message.maxCredit : CREDIT_BYTES;
       this.receiveCredit = Math.min(MAX_CREDIT_BYTES, peerMaxCredit);
       this.peerResumes = message.resumeFiles === true;
+      this.peerReadsParts = message.manifestParts === true;
       this.update({ resumable: message.resumable === true });
       this.tryPair();
       return;
     }
     if (!this.paired) throw new Error('Confirm the matching verification code before sending files.');
     if (message.type === 'MANIFEST' && this.role === 'receiver' && this.snapshot.phase === 'compare') {
-      const entries = readManifest(message.entries);
+      this.manifest.push(...readManifest(message.entries, this.manifest));
+      if (message.more === true) return;
+      const entries = this.manifest;
       this.update({ entries, total: entries.reduce((sum, entry) => sum + entry.size, 0), phase: 'select-save' });
       return;
     }

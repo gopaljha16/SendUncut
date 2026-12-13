@@ -16,3 +16,9 @@ self.addEventListener('fetch', (event) => {
     return await caches.match(offlinePage) ?? new Response('SendUncut requires an internet connection.', { status: 503 });
   }));
 });
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(self.clients.matchAll({ type: 'window' }).then((windows) =>
+    (windows.find((client) => new URL(client.url).pathname.startsWith('/transfer/')) ?? windows[0])?.focus()));
+});

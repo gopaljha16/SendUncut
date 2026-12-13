@@ -60,7 +60,7 @@ export const topics = {
     intro: 'Keep the sender and recipient online, with both transfer tabs open.',
     details: [
       'If the invitation expires, ask the sender to create a fresh one. Once used, the invitation cannot be redeemed by another browser.',
-      'Use desktop Chrome or Edge for files that need to be saved directly to disk. A browser download is available for smaller transfers when direct saving is unavailable.',
+      'Use desktop Chrome or Edge for files that need to be saved directly to disk. Other browsers receive the files first and then offer them as downloads, up to the limit shown before you join.',
       'If verification fails, create a new transfer and keep the original file available throughout.',
       'If the connection drops, keep both tabs open. The transfer continues by itself when the connection returns within 10 minutes.',
       'For a single large file, choose Save with checkpoints to keep partial progress on disk. If the transfer stops, open a new invitation and choose Continue a partial file. Do not select the partial file in a normal save window, because the browser empties it.',
@@ -75,6 +75,7 @@ export const topics = {
       'The service processes IP addresses and temporary session information to connect peers and limit abuse. A direct connection can expose network addresses to the other peer.',
       'File names and integrity digests travel over the established connection. Invitation material in the URL fragment is processed by the browser.',
       'The receiving browser writes the files to the location selected by the recipient. Closing the session clears the current transfer from the page.',
+      'Browsers that cannot save straight to disk keep a temporary copy of large files in their private storage. It is deleted the next time you open the transfer page after closing the tab, or when you clear site data.',
       'If you save a local summary, this browser retains the date, file count and byte count until you clear the history.',
       'The signaling service logs aggregate counts of invitations, approvals, denied joins and reported outcomes. These counts contain no addresses, file details or invitation identifiers.',
     ],
@@ -92,7 +93,7 @@ export const topics = {
     intro: 'Support depends on File System Access capabilities rather than browser version numbers alone.',
     details: [
       'Desktop Chrome and Edge support direct streaming to a chosen file or folder, single-file checkpoints, and large transfers bounded by disk space.',
-      'Firefox, Safari, and mobile browsers fall back to in-memory downloads capped at 128 MB when direct disk saving is unavailable.',
+      'Other browsers, including phones, receive into private browser storage and then offer each file as a download. The limit is the storage the browser allows, shown before you join, and the device needs room for both copies. Without that storage the limit is 128 MB.',
       'Automated Chromium tests have verified 1 GB transfers and checkpoint recovery locally. Independent cross-network 10 GB and 50 GB benchmarks are still pending.',
       'Connections currently require a direct WebRTC path; networks behind strict symmetric NATs or firewalls may need a hotspot until controlled relay support is enabled.',
     ],
